@@ -115,6 +115,13 @@ class TestParseTransportConfig:
             with pytest.raises(ValueError, match="healthz"):
                 _parse_transport_config()
 
+    @pytest.mark.parametrize("value", ["/readyz", "readyz/"])
+    def test_readyz_path_is_rejected(self, value):
+        # /readyz is the readiness probe, and stays open when bearer auth is on.
+        with patch.dict(os.environ, {"GARMIN_MCP_PATH": value}):
+            with pytest.raises(ValueError, match="readyz"):
+                _parse_transport_config()
+
     def test_multisegment_path_is_preserved(self):
         with patch.dict(os.environ, {"GARMIN_MCP_PATH": "/a/b-secret"}):
             _, _, _, path = _parse_transport_config()

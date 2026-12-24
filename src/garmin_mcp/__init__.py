@@ -450,11 +450,11 @@ def _parse_transport_config() -> tuple[str, str, int, str]:
     # root mount is never intended for this and would be a footgun).
     core = os.getenv("GARMIN_MCP_PATH", "/mcp").strip().strip("/")
     http_path = "/" + core if core else "/mcp"
-    if http_path == "/healthz":
-        # /healthz is registered as the health probe on HTTP transports; a
-        # secret path there would silently shadow it. Reject rather than surprise.
+    if http_path in ("/healthz", "/readyz"):
+        # Both are registered as probes on HTTP transports (and stay open under
+        # bearer auth); a secret path there would collide with them.
         raise ValueError(
-            "GARMIN_MCP_PATH must not be '/healthz' (reserved for the health probe)"
+            f"GARMIN_MCP_PATH must not be '{http_path}' (reserved for the health probes)"
         )
     return transport, http_host, http_port, http_path
 
