@@ -2643,3 +2643,83 @@ async def test_set_power_zones_readback_failure_reports_committed(
     assert data["confirmation_error"]
     assert data["submitted_configuration"]["functionalThresholdPower"] == 255
     mock_garmin_client.update_power_zones.assert_called_once()
+
+
+def _complete_training_status():
+    return {
+        "mostRecentTrainingStatus": {
+            "latestTrainingStatusData": {
+                "100": {
+                    "trainingStatus": 7,
+                    "acuteTrainingLoadDTO": {"dailyTrainingLoadAcute": 300},
+                }
+            }
+        },
+        "mostRecentVO2Max": {
+            "generic": {"vo2MaxValue": 50},
+            "cycling": {"vo2MaxValue": 55},
+        },
+        "mostRecentTrainingLoadBalance": {
+            "metricsTrainingLoadBalanceDTOMap": {"100": {"monthlyLoadAnaerobic": 90}}
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "path, lost",
+    [
+        (("mostRecentTrainingStatus",), {"training_status", "acute_load"}),
+        (
+            ("mostRecentTrainingStatus", "latestTrainingStatusData"),
+            {"training_status", "acute_load"},
+        ),
+        (
+            ("mostRecentTrainingStatus", "latestTrainingStatusData", "100"),
+            {"training_status", "acute_load"},
+        ),
+        (
+            ("mostRecentTrainingStatus", "latestTrainingStatusData", "100",
+             "acuteTrainingLoadDTO"),
+            {"acute_load"},
+        ),
+        (("mostRecentVO2Max",), {"vo2_max", "cycling_vo2_max"}),
+        (("mostRecentVO2Max", "generic"), {"vo2_max"}),
+        (("mostRecentVO2Max", "cycling"), {"cycling_vo2_max"}),
+        (("mostRecentTrainingLoadBalance",), {"monthly_load_anaerobic"}),
+        (
+            ("mostRecentTrainingLoadBalance", "metricsTrainingLoadBalanceDTOMap"),
+            {"monthly_load_anaerobic"},
+        ),
+        (
+            ("mostRecentTrainingLoadBalance", "metricsTrainingLoadBalanceDTOMap", "100"),
+            {"monthly_load_anaerobic"},
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_training_status_answers_when_a_section_is_null(
+    app_with_training, mock_garmin_client, path, lost
+):
+    """Garmin sends null for sections it has no data for (#4)."""
+    status = _complete_training_status()
+    section = status
+    for key in path[:-1]:
+        section = section[key]
+    section[path[-1]] = None
+    mock_garmin_client.get_training_status.return_value = status
+    mock_garmin_client.get_devices.return_value = None
+
+    result = await app_with_training.call_tool(
+        "get_training_status", {"date": "2024-01-15"}
+    )
+
+    data = json.loads(result[0][0].text)
+    values = {
+        "training_status": 7,
+        "acute_load": 300,
+        "vo2_max": 50,
+        "cycling_vo2_max": 55,
+        "monthly_load_anaerobic": 90,
+    }
+    for field, value in values.items():
+        assert data.get(field) == (None if field in lost else value), field
