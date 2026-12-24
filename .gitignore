@@ -11,7 +11,9 @@ build/
 
 # Virtual environments
 .env
+secrets/
 .venv/
+.uv-cache/
 *.log
 .DS_Store
 .claude.md
