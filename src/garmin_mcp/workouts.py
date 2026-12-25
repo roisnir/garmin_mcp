@@ -1,11 +1,15 @@
 """
 Workout-related functions for Garmin Connect MCP Server
 """
+import difflib
 import json
 import re
 import sys
 import datetime
+from garmin_mcp.local_time import resolve_local_time, user_timezone
 from garmin_mcp.workout_analysis import analyze_workout
+from garmin_mcp.workout_builders import _number_steps
+from garmin_mcp.write_errors import WriteTracker
 from typing import Any, Dict, List, Optional, Union
 
 _DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
@@ -824,6 +828,194 @@ def _is_already_scheduled(workout_id: int, calendar_date: str) -> bool:
     return False
 
 
+def _comparable(value: Any) -> Any:
+    """A curated step without its position, so inserting one doesn't change the rest."""
+    if isinstance(value, dict):
+        return {k: _comparable(v) for k, v in value.items() if k != "order"}
+    if isinstance(value, list):
+        return [_comparable(v) for v in value]
+    # Garmin stores 300 as 300.0
+    if isinstance(value, int) and not isinstance(value, bool):
+        return float(value)
+    return value
+
+
+def _require_complete_workout(workout_data: dict) -> None:
+    """Reject partial data, which would replace the stored workout with less."""
+    segments = workout_data.get("workoutSegments")
+    steps = list(_iter_workout_steps(workout_data)) if segments else []
+    if not (
+        workout_data.get("workoutName")
+        and workout_data.get("sportType")
+        and segments
+        and all(segment.get("workoutSteps") for segment in segments)
+        and all(
+            step.get("workoutSteps")
+            for step, _ in steps
+            if step.get("type") == "RepeatGroupDTO"
+        )
+    ):
+        raise ValueError(
+            "workout_data must be the complete workout, with workoutName, sportType "
+            "and workoutSegments that have workoutSteps (repeat groups too). Start "
+            "from get_workout_by_id(workout_id, raw=True)."
+        )
+    # Garmin's raw JSON carries the count twice; editing only one is ambiguous.
+    for step, path in steps:
+        if step.get("type") != "RepeatGroupDTO":
+            continue
+        count, value = step.get("numberOfIterations"), step.get("endConditionValue")
+        if type(count) is not int or count < 1:
+            raise ValueError(
+                f"{path}: numberOfIterations={count!r}; set the repeat count "
+                "to a positive integer"
+            )
+        if value is not None and count != value:
+            raise ValueError(
+                f"{path}: numberOfIterations={count} and "
+                f"endConditionValue={value} differ; set both to the repeat count"
+            )
+
+
+# Ids and positions that Garmin assigns, not part of the definition
+_SERVER_STEP_KEYS = {"stepId", "childStepId", "stepOrder", "displayOrder"}
+
+
+def _step_data(value: Any) -> Any:
+    """A stored or new step without server ids and empty placeholders."""
+    if isinstance(value, dict):
+        data = {
+            k: _step_data(v) for k, v in value.items() if k not in _SERVER_STEP_KEYS
+        }
+        return {k: v for k, v in data.items() if v not in (None, 0, "", {}, [])}
+    if isinstance(value, list):
+        return [_step_data(v) for v in value]
+    return value
+
+
+_ESTIMATE_KEYS = ("estimatedDurationInSecs", "estimatedDistanceInMeters")
+
+
+def _drop_stale_estimates(current: dict, new: dict) -> None:
+    """Drop estimates carried over from the stored workout when its steps change.
+
+    Garmin stores any estimate it is sent, even one that no longer fits the
+    steps, and calculates it only when it is absent. An estimate that differs
+    from the stored one was set on purpose and is kept.
+    """
+    def steps(workout):
+        return [
+            _step_data(segment.get("workoutSteps"))
+            for segment in workout.get("workoutSegments") or []
+        ]
+
+    if steps(current) == steps(new):
+        return
+    for key in _ESTIMATE_KEYS:
+        if new.get(key) == current.get(key):
+            new.pop(key, None)
+        for segment in new["workoutSegments"]:
+            segment.pop(key, None)
+
+
+def _workout_changes(current: dict, new: dict) -> Dict[str, Any]:
+    """Before and after for what a replacement would change."""
+    changes: Dict[str, Any] = {}
+    for label, read in (
+        ("name", lambda w: w.get("workoutName")),
+        ("description", lambda w: w.get("description") or None),
+        ("sport", lambda w: (w.get("sportType") or {}).get("sportTypeKey")),
+        ("poolLength", lambda w: w.get("poolLength") or None),
+        ("poolLengthUnit", lambda w: (w.get("poolLengthUnit") or {}).get("unitKey")),
+        ("segmentSports", lambda w: [
+            (segment.get("sportType") or {}).get("sportTypeKey")
+            for segment in w.get("workoutSegments") or []
+        ]),
+    ):
+        before, after = read(current), read(new)
+        if before != after:
+            changes[label] = {"before": before, "after": after}
+    for key in _ESTIMATE_KEYS:
+        before, after = current.get(key), new.get(key)
+        if before != after:
+            changes[key] = {
+                "before": before,
+                "after": "recalculated by Garmin" if after is None else after,
+            }
+
+    multisegment = any(
+        len(w.get("workoutSegments") or []) > 1 for w in (current, new)
+    )
+
+    def steps(workout):
+        """(shown, stored) for each top-level step."""
+        result = []
+        for number, segment in enumerate(workout.get("workoutSegments") or [], 1):
+            for step in segment.get("workoutSteps") or []:
+                shown = _curate_workout_step(step)
+                if multisegment:
+                    shown["segment"] = number
+                result.append((shown, _step_data(step)))
+        return result
+
+    old_steps, new_steps = steps(current), steps(new)
+    matcher = difflib.SequenceMatcher(
+        a=[json.dumps(_comparable(s), sort_keys=True) for s, _ in old_steps],
+        b=[json.dumps(_comparable(s), sort_keys=True) for s, _ in new_steps],
+        autojunk=False,
+    )
+    changed, added, removed = [], [], []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        paired = min(i2 - i1, j2 - j1)
+        for (before, old), (after, fresh) in zip(
+            old_steps[i1:i1 + paired], new_steps[j1:j1 + paired]
+        ):
+            fields = sorted(
+                k for k in old.keys() | fresh.keys() if old.get(k) != fresh.get(k)
+            )
+            if tag != "equal" or fields:
+                changed.append(
+                    {"before": before, "after": after, "changed_fields": fields}
+                )
+        removed.extend(shown for shown, _ in old_steps[i1 + paired:i2])
+        added.extend(shown for shown, _ in new_steps[j1 + paired:j2])
+    changes.update(changed_steps=changed, added_steps=added, removed_steps=removed)
+    return changes
+
+
+def _renumber_steps(workout_data: dict) -> None:
+    """One depth-first stepOrder counter over every segment of the workout."""
+    order = 1
+    for segment in workout_data["workoutSegments"]:
+        order = _number_steps(segment["workoutSteps"], order)
+
+
+def _upcoming_dates(workout_id: int) -> Optional[List[str]]:
+    """Dates from today to a year ahead that use this workout; None if unknown."""
+    try:
+        today = resolve_local_time(None).date()
+        end = today + datetime.timedelta(days=365)
+        # Without GARMIN_TZ "today" is UTC's, which can be the user's tomorrow.
+        start = today if user_timezone() else today - datetime.timedelta(days=1)
+        query = {
+            "query": (
+                f'query{{workoutScheduleSummariesScalar('
+                f'startDate:"{start.isoformat()}", endDate:"{end.isoformat()}")}}'
+            )
+        }
+        result = garmin_client.query_garmin_graphql(query)
+        if result.get("errors"):
+            return None
+        entries = result["data"]["workoutScheduleSummariesScalar"]
+        return sorted({
+            entry["scheduleDate"]
+            for entry in entries
+            if entry.get("workoutId") == workout_id
+        })
+    except Exception:
+        return None
+
+
 def _get_garmin_coach_workouts(calendar_date: str) -> str:
     """Return curated workouts from the active Garmin Coach/training plan."""
     _validate_date(calendar_date, "calendar_date")
@@ -1243,6 +1435,94 @@ def register_tools(app):
             "failed": total - succeeded,
             "results": results
         }, indent=2)
+
+    @app.tool()
+    async def update_workout(workout_id: int, workout_data: dict, confirm: bool = False) -> str:
+        """Replace an existing workout's definition, keeping its id
+
+        Use this to change a workout (steps, targets, name) instead of
+        uploading a new one. Calendar entries that use the workout stay linked
+        and show the new version, so nothing needs rescheduling.
+
+        Call once with confirm=false (the default) to preview what changes and
+        how many upcoming dates are affected, show that to the user, then call
+        again with confirm=true once they agree. An update cannot be undone.
+
+        Garmin replaces the whole workout, so workout_data must be the complete
+        workout, not only the changed fields. Start from
+        get_workout_by_id(workout_id, raw=True) (the default summary leaves
+        fields out and is not accepted here). The structure, target-value and
+        end-condition rules of upload_workout apply. Pace targets are speeds in
+        meters per second, not min/km (5:00/km = 3.333 m/s).
+
+        stepOrder is renumbered depth-first from the position of each step, so
+        to reorder steps, move them in the list. When steps change, estimated
+        duration and distance left as they were are recalculated by Garmin, which
+        gives no duration for distance steps.
+
+        Args:
+            workout_id: ID of the workout to replace (from get_workouts)
+            workout_data: The complete new workout structure, as for upload_workout
+            confirm: Must be true to actually write. Default false returns a preview.
+        """
+        tracker = WriteTracker("update_workout", "Error updating workout")
+        try:
+            _normalize_workout_steps(workout_data)
+            _validate_end_condition_steps(workout_data)
+            _validate_target_type_steps(workout_data)
+            _require_complete_workout(workout_data)
+            # Before both the preview and the write, so they show the same steps.
+            _renumber_steps(workout_data)
+
+            current = garmin_client.get_workout_by_id(workout_id)
+            if not isinstance(current, dict) or not current:
+                raise ValueError(f"Workout {workout_id} not found")
+            _drop_stale_estimates(current, workout_data)
+
+            if not confirm:
+                preview = {
+                    "status": "needs_confirmation",
+                    "workout_id": workout_id,
+                    "name": current.get("workoutName"),
+                    "changes": _workout_changes(current, workout_data),
+                }
+                dates = _upcoming_dates(workout_id)
+                if dates is None:
+                    preview["upcoming_dates_affected"] = "unknown"
+                else:
+                    preview["upcoming_dates_affected"] = len(dates)
+                    preview["upcoming_dates"] = dates
+                preview["message"] = (
+                    "Nothing was written. This overwrites the workout and cannot be "
+                    "undone, and the new version applies to every date that uses it. "
+                    "The comparison covers the name, description, sport, pool length, "
+                    "estimates and steps. Dates are counted for the next 365 days "
+                    "only, and an entry scheduled seconds ago may be missing. Show "
+                    "the user the changes and the number of dates, then "
+                    "call again with confirm=true once they agree."
+                )
+                return json.dumps(preview, indent=2)
+
+            # Ownership comes from the stored workout, never from the new data.
+            body = {
+                k: v for k, v in workout_data.items() if k not in ("ownerId", "author")
+            }
+            body.update(
+                {k: current[k] for k in ("ownerId", "author") if current.get(k) is not None}
+            )
+            body["workoutId"] = workout_id
+
+            tracker.sending()
+            garmin_client.update_workout(workout_id, body)
+            tracker.committed()
+            return json.dumps({
+                "status": "success",
+                "workout_id": workout_id,
+                "name": body.get("workoutName"),
+                "message": f"Workout {workout_id} updated",
+            }, indent=2)
+        except Exception as e:
+            return tracker.error(e)
 
     @app.tool()
     async def delete_workout(workout_id: int, confirm: bool = False) -> str:

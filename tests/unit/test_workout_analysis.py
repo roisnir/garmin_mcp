@@ -54,3 +54,18 @@ def test_null_segment_pool_length_is_not_flagged():
     for workout in (swim_workout, run_workout):
         codes = {x["code"] for x in analyze_workout(workout)["issues"]}
         assert "SEGMENT_POOL_LENGTH" not in codes
+
+
+def test_step_order_is_one_counter_across_segments():
+    """Live Garmin rejects a multi-segment workout that restarts at 1."""
+    def workout(*orders):
+        return {"workoutSegments": [
+            {"workoutSteps": [{"stepOrder": order} for order in segment]}
+            for segment in orders
+        ]}
+
+    def codes(value):
+        return [issue["code"] for issue in analyze_workout(value)["issues"]]
+
+    assert "STEP_ORDER" not in codes(workout([1, 2], [3, 4]))
+    assert "STEP_ORDER" in codes(workout([1, 2], [1, 2]))

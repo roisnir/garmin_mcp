@@ -86,12 +86,12 @@ def analyze_workout(workout, expected_distance_m=None):
         issue("EMPTY_WORKOUT", "workoutSegments", "Expected non-empty segments", "error")
         segments = []
         duration_complete = distance_complete = False
+    orders = []  # Garmin numbers steps with one counter over all segments
     for i, segment in enumerate(segments):
         path = f"workoutSegments[{i}]"
         # Garmin returns "poolLength": null on every segment; only a value is lost.
         if segment.get("poolLength") is not None:
             issue("SEGMENT_POOL_LENGTH", path + ".poolLength", "Garmin discards segment pool length; set it on the workout")
-        orders = []
         steps = segment.get("workoutSteps") or []
         if not isinstance(steps, list) or not steps:
             issue("EMPTY_SEGMENT", path, "Expected non-empty steps", "error")
@@ -99,10 +99,10 @@ def analyze_workout(workout, expected_distance_m=None):
             continue
         sport = (segment.get("sportType") or workout.get("sportType") or {}).get("sportTypeKey")
         last = walk(steps, path + ".workoutSteps", 1, orders, sport)
-        if orders != list(range(1, len(orders) + 1)):
-            issue("STEP_ORDER", path, "Expected unique contiguous preorder stepOrder starting at 1", "error")
         if last and (last.get("stepType") or {}).get("stepTypeKey") == "rest":
             issue("TRAILING_REST", path, "Segment ends with rest")
+    if orders != list(range(1, len(orders) + 1)):
+        issue("STEP_ORDER", "workoutSegments", "Expected unique contiguous preorder stepOrder starting at 1 and continuing across segments", "error")
     if expected_distance_m is not None and not math.isclose(totals["total_distance_m"], expected_distance_m, abs_tol=0.01):
         issue("DISTANCE_MISMATCH", "workoutSegments", f"Expected {expected_distance_m} m; calculated {totals['total_distance_m']} m", "error")
     totals.update(distance_complete=distance_complete,
