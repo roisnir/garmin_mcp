@@ -839,6 +839,38 @@ def _comparable(value: Any) -> Any:
     return value
 
 
+def _require_complete_workout(workout_data: dict) -> None:
+    """Reject partial data, which would replace the stored workout with less."""
+    segments = workout_data.get("workoutSegments")
+    if not (
+        workout_data.get("workoutName")
+        and workout_data.get("sportType")
+        and segments
+        and all(segment.get("workoutSteps") for segment in segments)
+    ):
+        raise ValueError(
+            "workout_data must be the complete workout, with workoutName, sportType "
+            "and workoutSegments that have workoutSteps. Start from "
+            "get_workout_by_id(workout_id, raw=True)."
+        )
+
+
+# Ids and positions that Garmin assigns, not part of the definition
+_SERVER_STEP_KEYS = {"stepId", "childStepId", "stepOrder", "displayOrder"}
+
+
+def _step_data(value: Any) -> Any:
+    """A stored or new step without server ids and empty placeholders."""
+    if isinstance(value, dict):
+        data = {
+            k: _step_data(v) for k, v in value.items() if k not in _SERVER_STEP_KEYS
+        }
+        return {k: v for k, v in data.items() if v not in (None, 0, "", {}, [])}
+    if isinstance(value, list):
+        return [_step_data(v) for v in value]
+    return value
+
+
 def _workout_changes(current: dict, new: dict) -> Dict[str, Any]:
     """Before and after for what a replacement would change."""
     changes: Dict[str, Any] = {}
@@ -846,35 +878,52 @@ def _workout_changes(current: dict, new: dict) -> Dict[str, Any]:
         ("name", lambda w: w.get("workoutName")),
         ("description", lambda w: w.get("description") or None),
         ("sport", lambda w: (w.get("sportType") or {}).get("sportTypeKey")),
+        ("poolLength", lambda w: w.get("poolLength") or None),
+        ("poolLengthUnit", lambda w: (w.get("poolLengthUnit") or {}).get("unitKey")),
     ):
         before, after = read(current), read(new)
         if before != after:
             changes[label] = {"before": before, "after": after}
 
+    multisegment = any(
+        len(w.get("workoutSegments") or []) > 1 for w in (current, new)
+    )
+
     def steps(workout):
-        return [
-            _curate_workout_step(step)
-            for segment in workout.get("workoutSegments") or []
-            for step in segment.get("workoutSteps") or []
-        ]
+        """(shown, stored) for each top-level step."""
+        result = []
+        for number, segment in enumerate(workout.get("workoutSegments") or [], 1):
+            for step in segment.get("workoutSteps") or []:
+                shown = _curate_workout_step(step)
+                if multisegment:
+                    shown["segment"] = number
+                    shown["segment_sport"] = (
+                        segment.get("sportType") or {}
+                    ).get("sportTypeKey")
+                result.append((shown, _step_data(step)))
+        return result
 
     old_steps, new_steps = steps(current), steps(new)
     matcher = difflib.SequenceMatcher(
-        a=[json.dumps(_comparable(s), sort_keys=True) for s in old_steps],
-        b=[json.dumps(_comparable(s), sort_keys=True) for s in new_steps],
+        a=[json.dumps(_comparable(s), sort_keys=True) for s, _ in old_steps],
+        b=[json.dumps(_comparable(s), sort_keys=True) for s, _ in new_steps],
         autojunk=False,
     )
     changed, added, removed = [], [], []
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            continue
         paired = min(i2 - i1, j2 - j1)
-        changed.extend(
-            {"before": old_steps[i1 + n], "after": new_steps[j1 + n]}
-            for n in range(paired)
-        )
-        removed.extend(old_steps[i1 + paired:i2])
-        added.extend(new_steps[j1 + paired:j2])
+        for (before, old), (after, fresh) in zip(
+            old_steps[i1:i1 + paired], new_steps[j1:j1 + paired]
+        ):
+            fields = sorted(
+                k for k in old.keys() | fresh.keys() if old.get(k) != fresh.get(k)
+            )
+            if tag != "equal" or fields:
+                changed.append(
+                    {"before": before, "after": after, "changed_fields": fields}
+                )
+        removed.extend(shown for shown, _ in old_steps[i1 + paired:i2])
+        added.extend(shown for shown, _ in new_steps[j1 + paired:j2])
     changes.update(changed_steps=changed, added_steps=added, removed_steps=removed)
     return changes
 
@@ -1352,6 +1401,7 @@ def register_tools(app):
             _normalize_workout_steps(workout_data)
             _validate_end_condition_steps(workout_data)
             _validate_target_type_steps(workout_data)
+            _require_complete_workout(workout_data)
 
             current = garmin_client.get_workout_by_id(workout_id)
             if not isinstance(current, dict) or not current:
@@ -1373,8 +1423,8 @@ def register_tools(app):
                 preview["message"] = (
                     "Nothing was written. This overwrites the workout and cannot be "
                     "undone, and the new version applies to every date that uses it. "
-                    "The comparison covers the name, description, sport and main "
-                    "step fields. Show the user the changes and the number of dates, "
+                    "The comparison covers the name, description, sport, pool length "
+                    "and steps. Dates are counted for the next 365 days only. Show the user the changes and the number of dates, "
                     "then call again with confirm=true once they agree."
                 )
                 return json.dumps(preview, indent=2)

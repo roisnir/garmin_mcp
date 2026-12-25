@@ -266,3 +266,89 @@ async def test_preview_says_date_count_is_unknown_when_lookup_fails(client, resp
     assert result["upcoming_dates_affected"] == "unknown"
     assert "upcoming_dates" not in result
     _assert_nothing_written(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "workout_data",
+    [
+        {"workoutName": "Faster"},
+        # the shape of the default get_workout_by_id summary
+        {"id": WORKOUT_ID, "name": "Faster", "segments": [{"steps": []}]},
+        {k: v for k, v in _workout([_step(1, 240)]).items() if k != "workoutName"},
+        {k: v for k, v in _workout([_step(1, 240)]).items() if k != "sportType"},
+        {**_workout([]), "workoutSegments": []},
+        _workout([]),
+    ],
+    ids=["name-only", "summary", "no-name", "no-sport", "no-segments", "no-steps"],
+)
+async def test_incomplete_definition_is_rejected(client, workout_data):
+    result = await _update(client, workout_data, confirm=True)
+
+    assert result["status"] == "error"
+    assert "complete workout" in result["message"]
+    _assert_nothing_written(client)
+
+
+@pytest.mark.asyncio
+async def test_preview_shows_dropped_pool_length(client):
+    steps = [_step(1, 300)]
+    client.get_workout_by_id.return_value = {
+        **_stored(steps),
+        "poolLength": 25.0,
+        "poolLengthUnit": {"unitId": 1, "unitKey": "meter"},
+    }
+
+    result = await _update(client, _workout(steps))
+
+    assert result["changes"]["poolLength"] == {"before": 25.0, "after": None}
+    assert result["changes"]["poolLengthUnit"] == {"before": "meter", "after": None}
+
+
+@pytest.mark.asyncio
+async def test_preview_shows_step_moved_to_another_segment(client):
+    first, second = _warmup(), _step(2, 300)
+    stored = _stored([first])
+    stored["workoutSegments"].append(
+        {**_stored([second])["workoutSegments"][0], "segmentOrder": 2}
+    )
+    client.get_workout_by_id.return_value = stored
+    new = _workout([first, second])
+    new["workoutSegments"].append(
+        {**new["workoutSegments"][0], "segmentOrder": 2, "workoutSteps": [_step(3, 60)]}
+    )
+
+    changes = (await _update(client, new))["changes"]
+
+    [moved] = changes["changed_steps"]
+    assert (moved["before"]["segment"], moved["after"]["segment"]) == (2, 1)
+    assert [s["segment"] for s in changes["added_steps"]] == [2]
+
+
+@pytest.mark.asyncio
+async def test_preview_names_dropped_fields_the_step_view_does_not_show(client):
+    stored = _stored([_step(1, 300)])
+    stored["workoutSegments"][0]["workoutSteps"][0].update(
+        preferredEndConditionUnit={"unitKey": "kilometer"},
+        # Garmin's empty placeholders are not data
+        strokeType={"strokeTypeId": 0, "strokeTypeKey": None, "displayOrder": 0},
+        childStepId=None,
+    )
+    client.get_workout_by_id.return_value = stored
+
+    changes = (await _update(client, _workout([_step(1, 300)])))["changes"]
+
+    [changed] = changes["changed_steps"]
+    assert changed["changed_fields"] == ["preferredEndConditionUnit"]
+
+
+@pytest.mark.asyncio
+async def test_preview_of_unchanged_workout_reports_no_changes(client):
+    result = await _update(client, _workout([_step(1, 300)]))
+
+    assert result["changes"] == {
+        "changed_steps": [],
+        "added_steps": [],
+        "removed_steps": [],
+    }
+    assert "365 days" in result["message"]
