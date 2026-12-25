@@ -6,7 +6,7 @@ import json
 import re
 import sys
 import datetime
-from garmin_mcp.local_time import resolve_local_time
+from garmin_mcp.local_time import resolve_local_time, user_timezone
 from garmin_mcp.workout_analysis import analyze_workout
 from garmin_mcp.write_errors import WriteTracker
 from typing import Any, Dict, List, Optional, Union
@@ -842,17 +842,32 @@ def _comparable(value: Any) -> Any:
 def _require_complete_workout(workout_data: dict) -> None:
     """Reject partial data, which would replace the stored workout with less."""
     segments = workout_data.get("workoutSegments")
+    steps = list(_iter_workout_steps(workout_data)) if segments else []
     if not (
         workout_data.get("workoutName")
         and workout_data.get("sportType")
         and segments
         and all(segment.get("workoutSteps") for segment in segments)
+        and all(
+            step.get("workoutSteps")
+            for step, _ in steps
+            if step.get("type") == "RepeatGroupDTO"
+        )
     ):
         raise ValueError(
             "workout_data must be the complete workout, with workoutName, sportType "
-            "and workoutSegments that have workoutSteps. Start from "
-            "get_workout_by_id(workout_id, raw=True)."
+            "and workoutSegments that have workoutSteps (repeat groups too). Start "
+            "from get_workout_by_id(workout_id, raw=True)."
         )
+    # Garmin's raw JSON carries the count twice; editing only one is ambiguous.
+    for step, path in steps:
+        count, value = step.get("numberOfIterations"), step.get("endConditionValue")
+        if step.get("type") == "RepeatGroupDTO" and None not in (count, value):
+            if count != value:
+                raise ValueError(
+                    f"{path}: numberOfIterations={count} and "
+                    f"endConditionValue={value} differ; set both to the repeat count"
+                )
 
 
 # Ids and positions that Garmin assigns, not part of the definition
@@ -933,10 +948,12 @@ def _upcoming_dates(workout_id: int) -> Optional[List[str]]:
     try:
         today = resolve_local_time(None).date()
         end = today + datetime.timedelta(days=365)
+        # Without GARMIN_TZ "today" is UTC's, which can be the user's tomorrow.
+        start = today if user_timezone() else today - datetime.timedelta(days=1)
         query = {
             "query": (
                 f'query{{workoutScheduleSummariesScalar('
-                f'startDate:"{today.isoformat()}", endDate:"{end.isoformat()}")}}'
+                f'startDate:"{start.isoformat()}", endDate:"{end.isoformat()}")}}'
             )
         }
         result = garmin_client.query_garmin_graphql(query)

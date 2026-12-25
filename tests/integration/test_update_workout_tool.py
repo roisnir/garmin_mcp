@@ -352,3 +352,71 @@ async def test_preview_of_unchanged_workout_reports_no_changes(client):
         "removed_steps": [],
     }
     assert "365 days" in result["message"]
+
+
+def _repeat(steps, **counts):
+    return {
+        "type": "RepeatGroupDTO",
+        "stepOrder": 1,
+        "stepType": {"stepTypeId": 6, "stepTypeKey": "repeat"},
+        "endCondition": {"conditionTypeId": 7, "conditionTypeKey": "iterations"},
+        "workoutSteps": steps,
+        **counts,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "group",
+    [
+        _repeat([], numberOfIterations=5),
+        _repeat([_repeat([], numberOfIterations=2)], numberOfIterations=5),
+    ],
+    ids=["empty", "nested-empty"],
+)
+async def test_empty_repeat_group_is_rejected(client, group):
+    result = await _update(client, _workout([group]), confirm=True)
+
+    assert result["status"] == "error"
+    assert "complete workout" in result["message"]
+    _assert_nothing_written(client)
+
+
+@pytest.mark.asyncio
+async def test_contradicting_repeat_counts_are_rejected(client):
+    group = _repeat([_step(2, 60)], numberOfIterations=6, endConditionValue=4.0)
+
+    result = await _update(client, _workout([group]), confirm=True)
+
+    assert result["status"] == "error"
+    assert "numberOfIterations" in result["message"]
+    _assert_nothing_written(client)
+
+
+@pytest.mark.asyncio
+async def test_agreeing_repeat_counts_are_accepted(client):
+    group = _repeat([_step(2, 60)], numberOfIterations=6, endConditionValue=6.0)
+
+    result = await _update(client, _workout([group]), confirm=True)
+
+    assert result["status"] == "success"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "zone, days_back", [(None, 1), ("Pacific/Kiritimati", 0)], ids=["unset", "set"]
+)
+async def test_date_lookup_covers_today_when_time_zone_is_unknown(
+    client, monkeypatch, zone, days_back
+):
+    if zone:
+        monkeypatch.setenv("GARMIN_TZ", zone)
+    else:
+        monkeypatch.delenv("GARMIN_TZ", raising=False)
+    tz = ZoneInfo(zone or "UTC")
+    start = datetime.datetime.now(tz).date() - datetime.timedelta(days=days_back)
+
+    await _update(client, _workout([_step(1, 240)]))
+
+    query = client.query_garmin_graphql.call_args.args[0]["query"]
+    assert f'startDate:"{start.isoformat()}"' in query
