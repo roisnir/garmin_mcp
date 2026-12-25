@@ -497,3 +497,60 @@ async def test_step_order_continues_across_segments(client):
     await _update(client, new, confirm=True)
 
     assert _sent_orders(client) == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_preview_shows_sport_change_of_a_single_segment(client):
+    new = _workout([_step(1, 300)])
+    new["workoutSegments"][0]["sportType"] = {"sportTypeId": 2, "sportTypeKey": "cycling"}
+
+    changes = (await _update(client, new))["changes"]
+
+    assert changes["segmentSports"] == {"before": ["running"], "after": ["cycling"]}
+    assert "sport" not in changes
+    assert changes["changed_steps"] == []
+
+
+def _with_estimates(workout, duration, distance=None):
+    workout.update(estimatedDurationInSecs=duration, estimatedDistanceInMeters=distance)
+    workout["workoutSegments"][0].update(
+        estimatedDurationInSecs=duration, estimatedDistanceInMeters=distance
+    )
+    return workout
+
+
+@pytest.mark.asyncio
+async def test_old_estimates_are_not_sent_with_changed_steps(client):
+    """Live Garmin keeps a sent estimate, and calculates it only when absent."""
+    client.get_workout_by_id.return_value = _with_estimates(_stored([_step(1, 300)]), 300)
+    new = _with_estimates(_workout([_step(1, 600)]), 300)
+
+    preview = await _update(client, copy.deepcopy(new))
+    await _update(client, new, confirm=True)
+
+    body = client.update_workout.call_args.args[1]
+    for part in (body, body["workoutSegments"][0]):
+        assert "estimatedDurationInSecs" not in part
+        assert "estimatedDistanceInMeters" not in part
+    assert preview["changes"]["estimatedDurationInSecs"] == {
+        "before": 300,
+        "after": "recalculated by Garmin",
+    }
+    assert "estimatedDistanceInMeters" not in preview["changes"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "seconds, duration", [(300, 300), (600, 650)], ids=["steps-unchanged", "set-on-purpose"]
+)
+async def test_estimates_that_still_apply_are_kept(client, seconds, duration):
+    client.get_workout_by_id.return_value = _with_estimates(_stored([_step(1, 300)]), 300)
+
+    await _update(
+        client,
+        _with_estimates(_workout([_step(1, seconds)], name="Renamed"), duration),
+        confirm=True,
+    )
+
+    body = client.update_workout.call_args.args[1]
+    assert body["estimatedDurationInSecs"] == duration

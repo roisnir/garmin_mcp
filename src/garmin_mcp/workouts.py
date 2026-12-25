@@ -893,6 +893,31 @@ def _step_data(value: Any) -> Any:
     return value
 
 
+_ESTIMATE_KEYS = ("estimatedDurationInSecs", "estimatedDistanceInMeters")
+
+
+def _drop_stale_estimates(current: dict, new: dict) -> None:
+    """Drop estimates carried over from the stored workout when its steps change.
+
+    Garmin stores any estimate it is sent, even one that no longer fits the
+    steps, and calculates it only when it is absent. An estimate that differs
+    from the stored one was set on purpose and is kept.
+    """
+    def steps(workout):
+        return [
+            _step_data(segment.get("workoutSteps"))
+            for segment in workout.get("workoutSegments") or []
+        ]
+
+    if steps(current) == steps(new):
+        return
+    for key in _ESTIMATE_KEYS:
+        if new.get(key) == current.get(key):
+            new.pop(key, None)
+        for segment in new["workoutSegments"]:
+            segment.pop(key, None)
+
+
 def _workout_changes(current: dict, new: dict) -> Dict[str, Any]:
     """Before and after for what a replacement would change."""
     changes: Dict[str, Any] = {}
@@ -902,10 +927,21 @@ def _workout_changes(current: dict, new: dict) -> Dict[str, Any]:
         ("sport", lambda w: (w.get("sportType") or {}).get("sportTypeKey")),
         ("poolLength", lambda w: w.get("poolLength") or None),
         ("poolLengthUnit", lambda w: (w.get("poolLengthUnit") or {}).get("unitKey")),
+        ("segmentSports", lambda w: [
+            (segment.get("sportType") or {}).get("sportTypeKey")
+            for segment in w.get("workoutSegments") or []
+        ]),
     ):
         before, after = read(current), read(new)
         if before != after:
             changes[label] = {"before": before, "after": after}
+    for key in _ESTIMATE_KEYS:
+        before, after = current.get(key), new.get(key)
+        if before != after:
+            changes[key] = {
+                "before": before,
+                "after": "recalculated by Garmin" if after is None else after,
+            }
 
     multisegment = any(
         len(w.get("workoutSegments") or []) > 1 for w in (current, new)
@@ -919,9 +955,6 @@ def _workout_changes(current: dict, new: dict) -> Dict[str, Any]:
                 shown = _curate_workout_step(step)
                 if multisegment:
                     shown["segment"] = number
-                    shown["segment_sport"] = (
-                        segment.get("sportType") or {}
-                    ).get("sportTypeKey")
                 result.append((shown, _step_data(step)))
         return result
 
@@ -1423,7 +1456,9 @@ def register_tools(app):
         meters per second, not min/km (5:00/km = 3.333 m/s).
 
         stepOrder is renumbered depth-first from the position of each step, so
-        to reorder steps, move them in the list.
+        to reorder steps, move them in the list. When steps change, estimated
+        duration and distance left as they were are recalculated by Garmin, which
+        gives no duration for distance steps.
 
         Args:
             workout_id: ID of the workout to replace (from get_workouts)
@@ -1442,6 +1477,7 @@ def register_tools(app):
             current = garmin_client.get_workout_by_id(workout_id)
             if not isinstance(current, dict) or not current:
                 raise ValueError(f"Workout {workout_id} not found")
+            _drop_stale_estimates(current, workout_data)
 
             if not confirm:
                 preview = {
@@ -1459,9 +1495,11 @@ def register_tools(app):
                 preview["message"] = (
                     "Nothing was written. This overwrites the workout and cannot be "
                     "undone, and the new version applies to every date that uses it. "
-                    "The comparison covers the name, description, sport, pool length "
-                    "and steps. Dates are counted for the next 365 days only. Show the user the changes and the number of dates, "
-                    "then call again with confirm=true once they agree."
+                    "The comparison covers the name, description, sport, pool length, "
+                    "estimates and steps. Dates are counted for the next 365 days "
+                    "only, and an entry scheduled seconds ago may be missing. Show "
+                    "the user the changes and the number of dates, then "
+                    "call again with confirm=true once they agree."
                 )
                 return json.dumps(preview, indent=2)
 
