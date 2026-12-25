@@ -3627,3 +3627,157 @@ async def test_get_scheduled_workouts_handles_null_graphql_data(app_with_workout
     text = result[0][0].text
     assert "NoneType" not in text
     assert "No workouts scheduled" in text
+
+
+# delete_workout(s) calendar check (issue #11)
+def _named_workout(workout_id):
+    return {"workoutId": workout_id, "workoutName": f"Workout {workout_id}"}
+
+
+def _calendar(*entries):
+    return {"data": {"workoutScheduleSummariesScalar": [
+        {"workoutId": workout_id, "scheduleDate": date}
+        for workout_id, date in entries
+    ]}}
+
+
+@pytest.mark.asyncio
+async def test_delete_workouts_deletes_none_when_one_is_scheduled(
+    app_with_workouts, mock_garmin_client
+):
+    mock_garmin_client.get_workout_by_id.side_effect = _named_workout
+    mock_garmin_client.query_garmin_graphql.return_value = _calendar(
+        (222, "2030-03-09"), (222, "2030-03-02"), (999, "2030-03-03")
+    )
+
+    result = await app_with_workouts.call_tool(
+        "delete_workouts", {"workout_ids": [111, 222, 333], "confirm": True}
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["status"] == "failed"
+    assert data["scheduled_workouts"] == [{
+        "workout_id": 222,
+        "name": "Workout 222",
+        "upcoming_dates": ["2030-03-02", "2030-03-09"],
+    }]
+    assert "ask the user" in data["message"]
+    mock_garmin_client.delete_workout.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calendar", [
+    {"side_effect": Exception("calendar down")},
+    {"return_value": {"errors": [{"message": "boom"}], "data": None}},
+])
+async def test_delete_workouts_deletes_none_when_calendar_is_unreadable(
+    app_with_workouts, mock_garmin_client, calendar
+):
+    mock_garmin_client.get_workout_by_id.side_effect = _named_workout
+    mock_garmin_client.query_garmin_graphql.configure_mock(**calendar)
+
+    result = await app_with_workouts.call_tool(
+        "delete_workouts", {"workout_ids": [111, 222], "confirm": True}
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["status"] == "failed"
+    assert "calendar could not be read" in data["message"]
+    mock_garmin_client.delete_workout.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable", [Exception("404"), None, {}])
+async def test_delete_workouts_deletes_none_when_a_workout_is_unreadable(
+    app_with_workouts, mock_garmin_client, unreadable
+):
+    def get_workout(workout_id):
+        if workout_id != 222:
+            return _named_workout(workout_id)
+        if isinstance(unreadable, Exception):
+            raise unreadable
+        return unreadable
+
+    mock_garmin_client.get_workout_by_id.side_effect = get_workout
+    mock_garmin_client.get_workouts.return_value = []
+
+    result = await app_with_workouts.call_tool(
+        "delete_workouts", {"workout_ids": [111, 222], "confirm": True}
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["status"] == "failed"
+    assert data["unreadable_ids"] == [222]
+    mock_garmin_client.delete_workout.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_workouts_rejects_an_empty_list(app_with_workouts, mock_garmin_client):
+    result = await app_with_workouts.call_tool(
+        "delete_workouts", {"workout_ids": [], "confirm": True}
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["status"] == "failed"
+    assert "No workout ids" in data["message"]
+    mock_garmin_client.delete_workout.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_workouts_counts_repeated_ids_once(
+    app_with_workouts, mock_garmin_client
+):
+    mock_garmin_client.get_workout_by_id.side_effect = _named_workout
+
+    result = await app_with_workouts.call_tool(
+        "delete_workouts", {"workout_ids": [111, 222, 111], "confirm": True}
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["total"] == 2
+    assert data["succeeded"] == 2
+    assert mock_garmin_client.delete_workout.call_args_list == [call(111), call(222)]
+    mock_garmin_client.query_garmin_graphql.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name,arguments", [
+    ("delete_workout", {"workout_id": 111}),
+    ("delete_workouts", {"workout_ids": [111]}),
+])
+async def test_delete_is_blocked_by_a_date_added_after_the_preview(
+    app_with_workouts, mock_garmin_client, tool_name, arguments
+):
+    mock_garmin_client.get_workout_by_id.side_effect = _named_workout
+
+    preview = await app_with_workouts.call_tool(tool_name, arguments)
+    mock_garmin_client.query_garmin_graphql.return_value = _calendar((111, "2030-03-02"))
+    confirmed = await app_with_workouts.call_tool(
+        tool_name, {**arguments, "confirm": True}
+    )
+
+    assert json.loads(preview[0][0].text)["status"] == "needs_confirmation"
+    data = json.loads(confirmed[0][0].text)
+    assert data["scheduled_workouts"][0]["upcoming_dates"] == ["2030-03-02"]
+    mock_garmin_client.delete_workout.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name,arguments", [
+    ("delete_workout", {"workout_id": 111}),
+    ("delete_workouts", {"workout_ids": [111]}),
+])
+async def test_delete_warns_about_permanence_and_date_check_limits(
+    app_with_workouts, mock_garmin_client, tool_name, arguments
+):
+    mock_garmin_client.get_workout_by_id.side_effect = _named_workout
+
+    preview = await app_with_workouts.call_tool(tool_name, arguments)
+    tools = {tool.name: tool for tool in await app_with_workouts.list_tools()}
+
+    message = json.loads(preview[0][0].text)["message"]
+    for text in (message, tools[tool_name].description):
+        text = " ".join(text.split())
+        assert "permanent" in text.lower()
+        assert "next 365 days" in text
+        assert "scheduled seconds ago may be missing" in text

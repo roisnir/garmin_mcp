@@ -10,7 +10,7 @@ from garmin_mcp.local_time import resolve_local_time, user_timezone
 from garmin_mcp.workout_analysis import analyze_workout
 from garmin_mcp.workout_builders import _number_steps
 from garmin_mcp.write_errors import WriteTracker
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 _DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
 
@@ -495,8 +495,8 @@ def _get_all_workouts(client: Any) -> List[Dict[str, Any]]:
     return workouts
 
 
-def _workout_preview(client: Any, workout_id: int) -> Dict[str, Any]:
-    """Build a compact preview of a workout before deleting it."""
+def _workout_preview(client: Any, workout_id: int) -> Optional[Dict[str, Any]]:
+    """Build a compact preview of a workout; None if it can't be found or read."""
     preview: Dict[str, Any] = {"workout_id": workout_id}
 
     workout = None
@@ -519,14 +519,14 @@ def _workout_preview(client: Any, workout_id: int) -> Dict[str, Any]:
 
     get_workouts = getattr(client, "get_workouts", None)
     if not callable(get_workouts):
-        return preview
+        return None
     try:
         items = _get_all_workouts(client)
     except Exception:
-        return preview
+        return None
 
     if not isinstance(items, list):
-        return preview
+        return None
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -540,8 +540,8 @@ def _workout_preview(client: Any, workout_id: int) -> Dict[str, Any]:
                     "updated_date": summary.get("updated_date"),
                 }
             )
-            break
-    return {key: value for key, value in preview.items() if value is not None}
+            return {key: value for key, value in preview.items() if value is not None}
+    return None
 
 
 def _curate_step_target(
@@ -992,6 +992,12 @@ def _renumber_steps(workout_data: dict) -> None:
 
 def _upcoming_dates(workout_id: int) -> Optional[List[str]]:
     """Dates from today to a year ahead that use this workout; None if unknown."""
+    dates = _upcoming_dates_by_id([workout_id])
+    return None if dates is None else dates[workout_id]
+
+
+def _upcoming_dates_by_id(workout_ids: List[int]) -> Optional[Dict[int, List[str]]]:
+    """_upcoming_dates for several workouts, from one calendar query."""
     try:
         today = resolve_local_time(None).date()
         end = today + datetime.timedelta(days=365)
@@ -1007,13 +1013,67 @@ def _upcoming_dates(workout_id: int) -> Optional[List[str]]:
         if result.get("errors"):
             return None
         entries = result["data"]["workoutScheduleSummariesScalar"]
-        return sorted({
-            entry["scheduleDate"]
-            for entry in entries
-            if entry.get("workoutId") == workout_id
-        })
+        return {
+            workout_id: sorted({
+                entry["scheduleDate"]
+                for entry in entries
+                if entry.get("workoutId") == workout_id
+            })
+            for workout_id in workout_ids
+        }
     except Exception:
         return None
+
+
+def _check_deletable(
+    workout_ids: List[int],
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Previews of the workouts, and why none may be deleted (None if all may)."""
+    previews = [_workout_preview(garmin_client, workout_id) for workout_id in workout_ids]
+
+    unreadable_ids = [
+        workout_id
+        for workout_id, preview in zip(workout_ids, previews)
+        if preview is None
+    ]
+    if unreadable_ids:
+        return previews, {
+            "status": "failed",
+            "unreadable_ids": unreadable_ids,
+            "message": (
+                "Nothing was deleted. These workouts were not found or could not "
+                f"be read: {', '.join(map(str, unreadable_ids))}"
+            ),
+        }
+
+    dates = _upcoming_dates_by_id(workout_ids)
+    if dates is None:
+        return previews, {
+            "status": "failed",
+            "message": (
+                "Nothing was deleted. The calendar could not be read, so it is "
+                "unknown whether these workouts are scheduled. Try again later."
+            ),
+        }
+    scheduled = [
+        {
+            "workout_id": workout_id,
+            "name": preview.get("name"),
+            "upcoming_dates": dates[workout_id],
+        }
+        for workout_id, preview in zip(workout_ids, previews)
+        if dates[workout_id]
+    ]
+    if scheduled:
+        return previews, {
+            "status": "failed",
+            "scheduled_workouts": scheduled,
+            "message": (
+                "Nothing was deleted. These workouts are still on the calendar. "
+                "Show the user each one with its dates and ask the user what to do."
+            ),
+        }
+    return previews, None
 
 
 def _get_garmin_coach_workouts(calendar_date: str) -> str:
@@ -1530,14 +1590,22 @@ def register_tools(app):
 
         Permanently removes a workout from your Garmin Connect workout library.
         This cannot be undone. Call once with confirm=false (the default) to
-        preview the workout, then call again with confirm=true to delete it.
+        preview the workout, show that to the user, then call again with
+        confirm=true once they agree.
+
+        Nothing is deleted if the workout is scheduled on an upcoming date, or
+        if it or the calendar can't be read. Dates are checked for the next 365
+        days, and an entry scheduled seconds ago may be missing.
 
         Args:
             workout_id: ID of the workout to delete (get IDs from get_workouts)
             confirm: Must be true to actually delete. Default false returns a preview.
         """
         try:
-            preview = _workout_preview(garmin_client, workout_id)
+            previews, refusal = _check_deletable([workout_id])
+            if refusal:
+                return json.dumps(refusal, indent=2)
+            preview = previews[0]
             if not confirm:
                 return json.dumps(
                     {
@@ -1545,7 +1613,10 @@ def register_tools(app):
                         "workout": preview,
                         "message": (
                             "This permanently deletes the workout from Garmin Connect "
-                            "and cannot be undone. Call again with confirm=true to proceed."
+                            "and cannot be undone. No upcoming date uses it; dates are "
+                            "checked for the next 365 days, and an entry scheduled "
+                            "seconds ago may be missing. Show the user the workout, then "
+                            "call again with confirm=true once they agree."
                         ),
                     },
                     indent=2,
@@ -1581,13 +1652,30 @@ def register_tools(app):
 
         Permanently removes multiple workouts from your Garmin Connect workout library.
         This cannot be undone. Call once with confirm=false (the default) to
-        preview the workouts, then call again with confirm=true to delete them.
+        preview the workouts, show that to the user, then call again with
+        confirm=true once they agree.
+
+        None are deleted if any of them is scheduled on an upcoming date, or if
+        one of them or the calendar can't be read. Dates are checked for the next
+        365 days, and an entry scheduled seconds ago may be missing.
 
         Args:
             workout_ids: List of workout IDs to delete (get IDs from get_workouts)
             confirm: Must be true to actually delete. Default false returns a preview.
         """
-        previews = [_workout_preview(garmin_client, workout_id) for workout_id in workout_ids]
+        if not workout_ids:
+            return json.dumps({
+                "status": "failed",
+                "message": "No workout ids were given; nothing was deleted.",
+            }, indent=2)
+
+        # A repeated id is one workout.
+        workout_ids = list(dict.fromkeys(workout_ids))
+
+        previews, refusal = _check_deletable(workout_ids)
+        if refusal:
+            return json.dumps(refusal, indent=2)
+
         if not confirm:
             return json.dumps(
                 {
@@ -1596,7 +1684,10 @@ def register_tools(app):
                     "workouts": previews,
                     "message": (
                         "This permanently deletes these workouts from Garmin Connect "
-                        "and cannot be undone. Call again with confirm=true to proceed."
+                        "and cannot be undone. No upcoming date uses them; dates are "
+                        "checked for the next 365 days, and an entry scheduled "
+                        "seconds ago may be missing. Show the user the list, then "
+                        "call again with confirm=true once they agree."
                     ),
                 },
                 indent=2,
