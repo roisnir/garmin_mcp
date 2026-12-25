@@ -861,13 +861,19 @@ def _require_complete_workout(workout_data: dict) -> None:
         )
     # Garmin's raw JSON carries the count twice; editing only one is ambiguous.
     for step, path in steps:
+        if step.get("type") != "RepeatGroupDTO":
+            continue
         count, value = step.get("numberOfIterations"), step.get("endConditionValue")
-        if step.get("type") == "RepeatGroupDTO" and None not in (count, value):
-            if count != value:
-                raise ValueError(
-                    f"{path}: numberOfIterations={count} and "
-                    f"endConditionValue={value} differ; set both to the repeat count"
-                )
+        if type(count) is not int or count < 1:
+            raise ValueError(
+                f"{path}: numberOfIterations={count!r}; set the repeat count "
+                "to a positive integer"
+            )
+        if value is not None and count != value:
+            raise ValueError(
+                f"{path}: numberOfIterations={count} and "
+                f"endConditionValue={value} differ; set both to the repeat count"
+            )
 
 
 # Ids and positions that Garmin assigns, not part of the definition

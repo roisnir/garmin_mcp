@@ -420,3 +420,18 @@ async def test_date_lookup_covers_today_when_time_zone_is_unknown(
 
     query = client.query_garmin_graphql.call_args.args[0]["query"]
     assert f'startDate:"{start.isoformat()}"' in query
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm", [False, True])
+@pytest.mark.parametrize(
+    "counts", [{}, {"numberOfIterations": 0}], ids=["missing", "zero"]
+)
+async def test_repeat_group_without_positive_count_is_rejected(client, counts, confirm):
+    group = _repeat([_step(2, 60)], **counts)
+
+    result = await _update(client, _workout([group]), confirm=confirm)
+
+    assert result["status"] == "error"
+    assert "repeat count" in result["message"]
+    _assert_nothing_written(client)
