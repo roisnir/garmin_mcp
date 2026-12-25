@@ -1,0 +1,268 @@
+"""Integration tests for the update_workout tool, with a mocked Garmin client."""
+import copy
+import datetime
+import json
+from unittest.mock import Mock
+from zoneinfo import ZoneInfo
+
+import pytest
+from garminconnect import GarminConnectConnectionError
+from mcp.server.fastmcp import FastMCP
+
+from garmin_mcp import workouts
+
+WORKOUT_ID = 123456
+
+
+def _step(order, seconds, step_type_id=3, step_type="interval"):
+    return {
+        "type": "ExecutableStepDTO",
+        "stepOrder": order,
+        "stepType": {"stepTypeId": step_type_id, "stepTypeKey": step_type},
+        "endCondition": {"conditionTypeId": 2, "conditionTypeKey": "time"},
+        "endConditionValue": seconds,
+        "targetType": {"workoutTargetTypeId": 1, "workoutTargetTypeKey": "no.target"},
+    }
+
+
+def _workout(steps, name="Tempo", **extra):
+    sport = {"sportTypeId": 1, "sportTypeKey": "running"}
+    return {
+        "workoutName": name,
+        "sportType": sport,
+        "workoutSegments": [
+            {"segmentOrder": 1, "sportType": sport, "workoutSteps": steps}
+        ],
+        **extra,
+    }
+
+
+def _stored(steps, name="Tempo"):
+    """A workout as Garmin returns it, with server-side fields."""
+    stored_steps = [
+        {**step, "stepId": 900 + i, "endConditionValue": float(step["endConditionValue"])}
+        for i, step in enumerate(copy.deepcopy(steps))
+    ]
+    return _workout(
+        stored_steps,
+        name,
+        workoutId=WORKOUT_ID,
+        ownerId=80653452,
+        author={"userProfilePk": 80653452},
+    )
+
+
+def _calendar(*entries):
+    return {
+        "data": {
+            "workoutScheduleSummariesScalar": [
+                {"workoutId": workout_id, "scheduleDate": date}
+                for workout_id, date in entries
+            ]
+        }
+    }
+
+
+@pytest.fixture
+def client():
+    mock = Mock()
+    mock.get_workout_by_id.return_value = _stored([_step(1, 300)])
+    mock.query_garmin_graphql.return_value = _calendar()
+    mock.update_workout.return_value = {}
+    return mock
+
+
+async def _update(client, workout_data, **arguments):
+    workouts.configure(client)
+    app = workouts.register_tools(FastMCP("Test Workouts"))
+    result = await app.call_tool(
+        "update_workout",
+        {"workout_id": WORKOUT_ID, "workout_data": workout_data, **arguments},
+    )
+    return json.loads(result[0][0].text)
+
+
+def _assert_nothing_written(client):
+    client.update_workout.assert_not_called()
+    client.upload_workout.assert_not_called()
+    client.client.put.assert_not_called()
+    client.client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_without_confirm_nothing_is_written(client):
+    result = await _update(client, _workout([_step(1, 240)]))
+
+    assert result["status"] == "needs_confirmation"
+    _assert_nothing_written(client)
+
+
+@pytest.mark.asyncio
+async def test_confirm_writes_once_keeping_id_and_ownership(client):
+    new = _workout(
+        [_step(1, 240)], "Faster", workoutId=999, ownerId=1, author={"userProfilePk": 1}
+    )
+
+    result = await _update(client, new, confirm=True)
+
+    assert result["status"] == "success"
+    assert result["workout_id"] == WORKOUT_ID
+    client.update_workout.assert_called_once()
+    workout_id, body = client.update_workout.call_args.args
+    assert workout_id == WORKOUT_ID
+    assert body["workoutId"] == WORKOUT_ID
+    assert body["ownerId"] == 80653452
+    assert body["author"] == {"userProfilePk": 80653452}
+    assert body["workoutName"] == "Faster"
+    assert body["workoutSegments"] == new["workoutSegments"]
+    # Calendar entries are left alone: no upload, schedule or unschedule call.
+    client.upload_workout.assert_not_called()
+    client.client.post.assert_not_called()
+    client.client.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm", [False, True])
+@pytest.mark.parametrize(
+    "current", [None, {}, Exception("API Error 404")], ids=["none", "empty", "error"]
+)
+async def test_missing_or_unreadable_workout_is_not_written(client, current, confirm):
+    client.get_workout_by_id.side_effect = [current]
+
+    result = await _update(client, _workout([_step(1, 240)]), confirm=confirm)
+
+    assert result["status"] == "error"
+    assert result["write_committed"] is False
+    _assert_nothing_written(client)
+
+
+@pytest.mark.asyncio
+async def test_invalid_data_is_rejected_before_any_garmin_call(client):
+    step = _step(1, 240)
+    step["endCondition"] = {"conditionTypeId": 4, "conditionTypeKey": "heart.rate"}
+
+    result = await _update(client, _workout([step]), confirm=True)
+
+    assert result["status"] == "error"
+    assert "conditionTypeId" in result["message"]
+    client.get_workout_by_id.assert_not_called()
+    _assert_nothing_written(client)
+
+
+@pytest.mark.asyncio
+async def test_data_is_normalized_like_upload(client):
+    step = _step(1, 240)
+    step["targetType"] = {
+        "workoutTargetTypeId": 4,
+        "workoutTargetTypeKey": "heart.rate.zone",
+    }
+    step["targetValueOne"] = 2
+
+    await _update(client, _workout([step]), confirm=True)
+
+    body = client.update_workout.call_args.args[1]
+    sent = body["workoutSegments"][0]["workoutSteps"][0]
+    assert sent["zoneNumber"] == 2
+    assert "targetValueOne" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure, committed",
+    [("API Error 400 - bad step", False), ("API Error 504 - timeout", "unknown")],
+)
+async def test_failed_write_says_whether_it_may_have_landed(client, failure, committed):
+    client.update_workout.side_effect = GarminConnectConnectionError(failure)
+
+    result = await _update(client, _workout([_step(1, 240)]), confirm=True)
+
+    assert result["status"] == "error"
+    assert result["write_committed"] == committed
+    client.update_workout.assert_called_once()
+
+
+def _warmup(order=1):
+    return _step(order, 600, step_type_id=1, step_type="warmup")
+
+
+@pytest.mark.asyncio
+async def test_preview_shows_name_and_changed_steps(client):
+    client.get_workout_by_id.return_value = _stored([_warmup(), _step(2, 300)])
+
+    result = await _update(client, _workout([_warmup(), _step(2, 240)], "Faster"))
+
+    changes = result["changes"]
+    assert changes["name"] == {"before": "Tempo", "after": "Faster"}
+    assert changes["added_steps"] == []
+    assert changes["removed_steps"] == []
+    [changed] = changes["changed_steps"]
+    assert changed["before"]["end_condition_value"] == 300
+    assert changed["after"]["end_condition_value"] == 240
+
+
+@pytest.mark.asyncio
+async def test_preview_of_inserted_step_does_not_mark_later_steps_changed(client):
+    client.get_workout_by_id.return_value = _stored([_step(1, 300)])
+
+    result = await _update(client, _workout([_warmup(), _step(2, 300)]))
+
+    changes = result["changes"]
+    assert [s["type"] for s in changes["added_steps"]] == ["warmup"]
+    assert changes["changed_steps"] == []
+    assert changes["removed_steps"] == []
+    assert "name" not in changes
+
+
+@pytest.mark.asyncio
+async def test_preview_shows_removed_steps(client):
+    client.get_workout_by_id.return_value = _stored([_warmup(), _step(2, 300)])
+
+    result = await _update(client, _workout([_step(1, 300)]))
+
+    changes = result["changes"]
+    assert [s["type"] for s in changes["removed_steps"]] == ["warmup"]
+    assert changes["added_steps"] == []
+    assert changes["changed_steps"] == []
+
+
+@pytest.mark.asyncio
+async def test_preview_lists_upcoming_dates_of_this_workout(client, monkeypatch):
+    monkeypatch.setenv("GARMIN_TZ", "Pacific/Kiritimati")
+    today = datetime.datetime.now(ZoneInfo("Pacific/Kiritimati")).date()
+    client.query_garmin_graphql.return_value = _calendar(
+        (WORKOUT_ID, "2030-01-09"),
+        (555, "2030-01-03"),
+        (WORKOUT_ID, "2030-01-02"),
+        (WORKOUT_ID, "2030-01-02"),
+    )
+
+    result = await _update(client, _workout([_step(1, 240)]))
+
+    assert result["upcoming_dates"] == ["2030-01-02", "2030-01-09"]
+    assert result["upcoming_dates_affected"] == 2
+    query = client.query_garmin_graphql.call_args.args[0]["query"]
+    assert f'startDate:"{today.isoformat()}"' in query
+    assert f'endDate:"{(today + datetime.timedelta(days=365)).isoformat()}"' in query
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        Exception("API Error 500"),
+        None,
+        {"data": None},
+        {"data": {"workoutScheduleSummariesScalar": None}},
+        {"errors": [{"message": "boom"}], "data": {"workoutScheduleSummariesScalar": []}},
+    ],
+    ids=["error", "none", "null-data", "null-list", "graphql-errors"],
+)
+async def test_preview_says_date_count_is_unknown_when_lookup_fails(client, response):
+    client.query_garmin_graphql.side_effect = [response]
+
+    result = await _update(client, _workout([_step(1, 240)]))
+
+    assert result["status"] == "needs_confirmation"
+    assert result["upcoming_dates_affected"] == "unknown"
+    assert "upcoming_dates" not in result
+    _assert_nothing_written(client)
