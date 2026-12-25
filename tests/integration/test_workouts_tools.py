@@ -3429,6 +3429,49 @@ async def test_reschedule_workout_error(app_with_workouts, mock_garmin_client):
 
 
 # unschedule_workouts (batch) tests
+def _calendar_entries(entries):
+    """get_scheduled_workout_by_id over {id: (date, name)}; other ids are missing"""
+    def read(scheduled_workout_id):
+        if scheduled_workout_id not in entries:
+            return None
+        calendar_date, name = entries[scheduled_workout_id]
+        return {
+            "workoutScheduleId": scheduled_workout_id,
+            "calendarDate": calendar_date,
+            "workout": {"workoutId": 123456, "workoutName": name},
+        }
+    return read
+
+
+async def _unschedule_batch(app, ids, **kwargs):
+    import json as json_module
+
+    result = await app.call_tool(
+        "unschedule_workouts", {"scheduled_workout_ids": ids, **kwargs}
+    )
+    return json_module.loads(result[0][0].text)
+
+
+@pytest.mark.asyncio
+async def test_unschedule_workouts_preview_writes_nothing(app_with_workouts, mock_garmin_client):
+    """Without confirm the entries are listed and left on the calendar"""
+    mock_garmin_client.get_scheduled_workout_by_id.side_effect = _calendar_entries({
+        111: ("2024-01-15", "5K Tempo Run"),
+        222: ("2024-01-17", "Long Run"),
+    })
+
+    result_data = await _unschedule_batch(app_with_workouts, [111, 222])
+
+    assert result_data["status"] == "needs_confirmation"
+    assert result_data["total"] == 2
+    assert result_data["entries"] == [
+        {"date": "2024-01-15", "workout_name": "5K Tempo Run", "scheduled_workout_id": 111},
+        {"date": "2024-01-17", "workout_name": "Long Run", "scheduled_workout_id": 222},
+    ]
+    assert "confirm=true" in result_data["message"]
+    mock_garmin_client.unschedule_workout.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_unschedule_workouts_multiple(app_with_workouts, mock_garmin_client):
     """Test unschedule_workouts batch tool with multiple ids"""
@@ -3438,7 +3481,7 @@ async def test_unschedule_workouts_multiple(app_with_workouts, mock_garmin_clien
 
     result = await app_with_workouts.call_tool(
         "unschedule_workouts",
-        {"scheduled_workout_ids": [111, 222, 333]}
+        {"scheduled_workout_ids": [111, 222, 333], "confirm": True}
     )
 
     assert result is not None
@@ -3461,7 +3504,7 @@ async def test_unschedule_workouts_partial_failure(app_with_workouts, mock_garmi
 
     result = await app_with_workouts.call_tool(
         "unschedule_workouts",
-        {"scheduled_workout_ids": [111, 999]}
+        {"scheduled_workout_ids": [111, 999], "confirm": True}
     )
 
     assert result is not None
@@ -3472,6 +3515,65 @@ async def test_unschedule_workouts_partial_failure(app_with_workouts, mock_garmi
     assert result_data["results"][0]["status"] == "success"
     assert result_data["results"][1]["status"] == "error"
     assert "404" in result_data["results"][1]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm", [False, True])
+async def test_unschedule_workouts_bad_entry_aborts_all(
+    app_with_workouts, mock_garmin_client, confirm
+):
+    """One missing or unreadable entry means nothing is removed, and both are named"""
+    read = _calendar_entries({111: ("2024-01-15", "5K Tempo Run")})
+
+    def read_or_fail(scheduled_workout_id):
+        if scheduled_workout_id == 888:
+            raise Exception("API Error 404")
+        return read(scheduled_workout_id)
+
+    mock_garmin_client.get_scheduled_workout_by_id.side_effect = read_or_fail
+
+    result_data = await _unschedule_batch(
+        app_with_workouts, [111, 888, 999], confirm=confirm
+    )
+
+    assert result_data["status"] == "failed"
+    assert result_data["unreadable_ids"] == [888, 999]
+    assert "888, 999" in result_data["message"]
+    mock_garmin_client.unschedule_workout.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unschedule_workouts_repeated_ids_count_once(
+    app_with_workouts, mock_garmin_client
+):
+    """A repeated id is listed once and removed once"""
+    mock_garmin_client.get_scheduled_workout_by_id.side_effect = _calendar_entries({
+        111: ("2024-01-15", "5K Tempo Run"),
+        222: ("2024-01-17", "Long Run"),
+    })
+
+    preview = await _unschedule_batch(app_with_workouts, [222, 111, 222])
+    result_data = await _unschedule_batch(
+        app_with_workouts, [222, 111, 222], confirm=True
+    )
+
+    assert [e["scheduled_workout_id"] for e in preview["entries"]] == [222, 111]
+    assert result_data["total"] == 2
+    assert mock_garmin_client.unschedule_workout.call_args_list == [call(222), call(111)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm", [False, True])
+async def test_unschedule_workouts_empty_list(
+    app_with_workouts, mock_garmin_client, confirm
+):
+    """An empty list is reported and nothing is read or removed"""
+    result_data = await _unschedule_batch(app_with_workouts, [], confirm=confirm)
+
+    assert result_data["status"] == "failed"
+    assert "No scheduled workout ids" in result_data["message"]
+    mock_garmin_client.get_scheduled_workout_by_id.assert_not_called()
+    mock_garmin_client.unschedule_workout.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -1772,18 +1772,70 @@ def register_tools(app):
             }, indent=2)
 
     @app.tool()
-    async def unschedule_workouts(scheduled_workout_ids: list[int]) -> str:
+    async def unschedule_workouts(
+        scheduled_workout_ids: list[int], confirm: bool = False
+    ) -> str:
         """Remove multiple scheduled workouts from the Garmin Connect calendar
 
         Deletes multiple calendar entries in a single call. The underlying
-        workout templates are left intact in your library.
+        workout templates are left intact in your library. Call once with
+        confirm=false (the default) to list the entries, then call again with
+        the same ids and confirm=true to remove them. If any entry is not found
+        or cannot be read, nothing is removed.
 
         IMPORTANT: each id is a calendar-entry id (the "scheduled_workout_id"
         field from get_scheduled_workouts), not a workout id.
 
         Args:
             scheduled_workout_ids: List of calendar-entry ids from get_scheduled_workouts
+            confirm: Must be true to actually remove. Default false returns a preview.
         """
+        if not scheduled_workout_ids:
+            return json.dumps({
+                "status": "failed",
+                "message": "No scheduled workout ids were given; nothing was removed.",
+            }, indent=2)
+
+        # A repeated id is one calendar entry.
+        scheduled_workout_ids = list(dict.fromkeys(scheduled_workout_ids))
+
+        entries = []
+        unreadable_ids = []
+        for scheduled_workout_id in scheduled_workout_ids:
+            try:
+                entry = garmin_client.get_scheduled_workout_by_id(scheduled_workout_id)
+            except Exception:
+                entry = None
+            if not entry:
+                unreadable_ids.append(scheduled_workout_id)
+                continue
+            entries.append({
+                "date": entry.get("calendarDate"),
+                "workout_name": (entry.get("workout") or {}).get("workoutName"),
+                "scheduled_workout_id": scheduled_workout_id,
+            })
+
+        if unreadable_ids:
+            return json.dumps({
+                "status": "failed",
+                "unreadable_ids": unreadable_ids,
+                "message": (
+                    "Nothing was removed. These scheduled workouts were not found "
+                    f"or could not be read: {', '.join(map(str, unreadable_ids))}"
+                ),
+            }, indent=2)
+
+        if not confirm:
+            return json.dumps({
+                "status": "needs_confirmation",
+                "total": len(entries),
+                "entries": entries,
+                "message": (
+                    "This removes these entries from the calendar. The workouts "
+                    "stay in your library. Call again with confirm=true to proceed."
+                ),
+            }, indent=2)
+
         results = []
         for scheduled_workout_id in scheduled_workout_ids:
             try:
