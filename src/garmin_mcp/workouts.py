@@ -8,6 +8,7 @@ import sys
 import datetime
 from garmin_mcp.local_time import resolve_local_time, user_timezone
 from garmin_mcp.workout_analysis import analyze_workout
+from garmin_mcp.workout_builders import _number_steps
 from garmin_mcp.write_errors import WriteTracker
 from typing import Any, Dict, List, Optional, Union
 
@@ -949,6 +950,13 @@ def _workout_changes(current: dict, new: dict) -> Dict[str, Any]:
     return changes
 
 
+def _renumber_steps(workout_data: dict) -> None:
+    """One depth-first stepOrder counter over every segment of the workout."""
+    order = 1
+    for segment in workout_data["workoutSegments"]:
+        order = _number_steps(segment["workoutSteps"], order)
+
+
 def _upcoming_dates(workout_id: int) -> Optional[List[str]]:
     """Dates from today to a year ahead that use this workout; None if unknown."""
     try:
@@ -1414,6 +1422,9 @@ def register_tools(app):
         end-condition rules of upload_workout apply. Pace targets are speeds in
         meters per second, not min/km (5:00/km = 3.333 m/s).
 
+        stepOrder is renumbered depth-first from the position of each step, so
+        to reorder steps, move them in the list.
+
         Args:
             workout_id: ID of the workout to replace (from get_workouts)
             workout_data: The complete new workout structure, as for upload_workout
@@ -1425,6 +1436,8 @@ def register_tools(app):
             _validate_end_condition_steps(workout_data)
             _validate_target_type_steps(workout_data)
             _require_complete_workout(workout_data)
+            # Before both the preview and the write, so they show the same steps.
+            _renumber_steps(workout_data)
 
             current = garmin_client.get_workout_by_id(workout_id)
             if not isinstance(current, dict) or not current:

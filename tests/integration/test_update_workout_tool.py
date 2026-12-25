@@ -435,3 +435,65 @@ async def test_repeat_group_without_positive_count_is_rejected(client, counts, c
     assert result["status"] == "error"
     assert "repeat count" in result["message"]
     _assert_nothing_written(client)
+
+
+def _orders(steps):
+    """stepOrder values as sent, depth-first."""
+    for step in steps:
+        yield step["stepOrder"]
+        yield from _orders(step.get("workoutSteps", []))
+
+
+def _sent_orders(client):
+    body = client.update_workout.call_args.args[1]
+    return [
+        order
+        for segment in body["workoutSegments"]
+        for order in _orders(segment["workoutSteps"])
+    ]
+
+
+@pytest.mark.asyncio
+async def test_prepended_step_with_taken_order_is_renumbered(client):
+    new = [_warmup(order=1), _step(1, 300)]
+
+    preview = await _update(client, _workout(copy.deepcopy(new)))
+    await _update(client, _workout(new), confirm=True)
+
+    assert _sent_orders(client) == [1, 2]
+    changes = preview["changes"]
+    assert [(s["type"], s["order"]) for s in changes["added_steps"]] == [("warmup", 1)]
+    assert changes["changed_steps"] == []
+    assert changes["removed_steps"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("orders", [(2, 1), (7, 7)], ids=["out-of-order", "duplicate"])
+async def test_wrong_step_order_is_renumbered_by_position(client, orders):
+    first, second = orders
+
+    await _update(client, _workout([_warmup(first), _step(second, 300)]), confirm=True)
+
+    assert _sent_orders(client) == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_nested_repeat_groups_are_numbered_depth_first(client):
+    inner = _repeat([_step(1, 60), _step(1, 30)], numberOfIterations=2)
+    outer = _repeat([inner, _step(1, 90)], numberOfIterations=3)
+
+    await _update(client, _workout([_warmup(), outer, _step(1, 120)]), confirm=True)
+
+    assert _sent_orders(client) == [1, 2, 3, 4, 5, 6, 7]
+
+
+@pytest.mark.asyncio
+async def test_step_order_continues_across_segments(client):
+    new = _workout([_warmup(), _step(1, 300)])
+    new["workoutSegments"].append(
+        {**new["workoutSegments"][0], "segmentOrder": 2, "workoutSteps": [_step(1, 60)]}
+    )
+
+    await _update(client, new, confirm=True)
+
+    assert _sent_orders(client) == [1, 2, 3]
