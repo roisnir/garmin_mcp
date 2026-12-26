@@ -986,8 +986,8 @@ def _workout_changes(current: dict, new: dict) -> Dict[str, Any]:
 def _renumber_steps(workout_data: dict) -> None:
     """One depth-first stepOrder counter over every segment of the workout."""
     order = 1
-    for segment in workout_data["workoutSegments"]:
-        order = _number_steps(segment["workoutSteps"], order)
+    for segment in workout_data.get("workoutSegments", []):
+        order = _number_steps(segment.get("workoutSteps", []), order)
 
 
 def _upcoming_dates(workout_id: int) -> Optional[List[str]]:
@@ -1288,9 +1288,9 @@ def register_tools(app):
           Always include endCondition with conditionTypeId 7 and conditionTypeKey
           "iterations"; omitting conditionTypeId causes the API to silently corrupt
           the repeat count.
-        - stepOrder is one depth-first counter over the whole workout: a repeat
-          group takes the next number and its nested steps continue from there
-          (group 2, children 3 and 4, cooldown 5). Do not restart at 1 inside a group.
+        - stepOrder is assigned from each step's position in the list, replacing
+          any numbers sent: one depth-first counter over the whole workout (group
+          2, children 3 and 4, cooldown 5). To reorder steps, move them in the list.
 
         IMPORTANT: Heart rate targets come in two forms:
         - Named zone (e.g. Zone 2): set targetType to "heart.rate.zone" and use "zoneNumber" (1-5).
@@ -1407,6 +1407,7 @@ def register_tools(app):
             _validate_end_condition_steps(workout_data)
             _validate_target_type_steps(workout_data)
 
+            _renumber_steps(workout_data)
             # Pass dict directly - library handles conversion
             result = garmin_client.upload_workout(workout_data)
 
@@ -1441,9 +1442,9 @@ def register_tools(app):
           Always include endCondition with conditionTypeId 7 and conditionTypeKey
           "iterations"; omitting conditionTypeId causes the API to silently corrupt
           the repeat count.
-        - stepOrder is one depth-first counter over the whole workout: a repeat
-          group takes the next number and its nested steps continue from there
-          (group 2, children 3 and 4, cooldown 5). Do not restart at 1 inside a group.
+        - stepOrder is assigned from each step's position in the list, replacing
+          any numbers sent: one depth-first counter over the whole workout (group
+          2, children 3 and 4, cooldown 5). To reorder steps, move them in the list.
 
         IMPORTANT: For named heart rate zone targets, use "zoneNumber" (1-5), NOT targetValueOne/targetValueTwo.
         For custom heart-rate ranges, use targetType {"workoutTargetTypeId": 4,
@@ -1469,6 +1470,7 @@ def register_tools(app):
                 _normalize_workout_steps(workout_data)
                 _validate_end_condition_steps(workout_data)
                 _validate_target_type_steps(workout_data)
+                _renumber_steps(workout_data)
                 result = garmin_client.upload_workout(workout_data)
                 if isinstance(result, dict):
                     entry = {
@@ -1960,6 +1962,7 @@ def register_tools(app):
                     _normalize_workout_steps(workout_data)
                     _validate_end_condition_steps(workout_data)
                     _validate_target_type_steps(workout_data)
+                    _renumber_steps(workout_data)
                     upload_result = garmin_client.upload_workout(workout_data)
                     if not isinstance(upload_result, dict) or upload_result.get('workoutId') is None:
                         results.append({
