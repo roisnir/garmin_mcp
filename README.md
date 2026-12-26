@@ -684,6 +684,8 @@ By default the server communicates over **stdio**, which is what Claude Desktop,
 - `GARMIN_MCP_HTTP_TOKEN`: shared secret for the HTTP transports. When set, every request to `/mcp`, `/sse` and `/messages/` must carry `Authorization: Bearer <token>`; anything else gets `401`. `/healthz` and `/readyz` stay open for probes. See [Protecting the HTTP endpoint](#protecting-the-http-endpoint).
 - `GARMIN_MCP_STATELESS_HTTP`: set to `true` to run `streamable-http` without sessions (default `false`). The MCP SDK drops a stateful session after 30 minutes idle, so the first call after an idle gap gets `404 Session not found`; some clients (including claude.ai custom connectors) report that as a failed tool call rather than re-initializing and retrying. Stateless mode has no sessions to expire. No tool in this server depends on session state, so nothing is lost. Recommended for long-lived remote deployments.
 - `GARMIN_MCP_CALL_TIMEOUT`: per-request timeout in seconds for calls to Garmin (default `90`). Garmin's API occasionally stalls a single request indefinitely; without this bound the call hangs until the MCP client's own timeout fires and reports the whole server as unresponsive. On timeout the tool returns a clear, retry-able error instead. Set to `0` to disable the bound.
+- `GARMIN_MCP_MULTI_USER`: set to `true` to keep a separate Garmin account per signed-in user (default `false`). **Not usable yet**, see [Multi-user mode](#multi-user-mode-not-usable-yet).
+- `GARMIN_MCP_USER_TOKENS_DIR`: base folder for per-user Garmin tokens in multi-user mode (default `~/.garmin-mcp/users`).
 
 ```bash
 GARMIN_MCP_TRANSPORT=streamable-http garmin-mcp
@@ -694,6 +696,23 @@ When an HTTP transport is selected:
 - MCP clients connect to the **`/mcp`** path (e.g. `http://localhost:8000/mcp`).
 - **`GET /healthz`** returns `ok` as soon as the server is up — use it as a **liveness** probe.
 - **`GET /readyz`** reports whether Garmin login has finished — use it as a **readiness** probe. It returns `200 {"status": "ready"}` once login succeeded, and `503` with `{"status": "pending"}` while login is still running or `{"status": "failed"}` if it failed (re-run `garmin-mcp-auth` and restart).
+
+#### Multi-user mode (not usable yet)
+
+`GARMIN_MCP_MULTI_USER=true` makes each request use the Garmin account of the
+user who signed in. **There is no way to sign in yet** (the sign-in server and
+page are still to come, see
+[#3](https://github.com/roisnir/garmin_mcp/issues/3)), so turning it on refuses
+every tool call. Leave it off.
+
+- It requires `GARMIN_MCP_TRANSPORT=streamable-http` and
+  `GARMIN_MCP_STATELESS_HTTP=true`; the server refuses to start otherwise.
+- Tokens are stored in one folder per Garmin account ID under
+  `GARMIN_MCP_USER_TOKENS_DIR`, readable only by the user running the server.
+  Give each service its own folder: refresh locking does not span processes.
+- There is no default account. `GARMINTOKENS`, `GARMIN_EMAIL` and
+  `GARMIN_PASSWORD` are not used to serve requests, and `/readyz` does not wait
+  for a Garmin login.
 
 #### Protecting the HTTP endpoint
 

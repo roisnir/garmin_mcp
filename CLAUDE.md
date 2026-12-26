@@ -65,6 +65,7 @@ src/garmin_mcp/
 ├── tool_profiles.py            # Named subsets of registered tools
 ├── token_utils.py              # OAuth token management utilities
 ├── training.py                 # Training and performance metrics
+├── user_clients.py             # Per-user Garmin clients and tokens (multi-user)
 ├── user_profile.py             # User account information
 ├── weight_management.py        # Weight and body composition
 ├── womens_health.py            # Women's health tracking
@@ -155,6 +156,10 @@ garmin-mcp-auth
 ```
 
 This saves OAuth tokens to `~/.garminconnect` so the MCP server can start without an interactive terminal. Token utilities are in [token_utils.py](src/garmin_mcp/token_utils.py).
+
+### Multi-user mode
+
+`GARMIN_MCP_MULTI_USER=true` (off by default; needs stateless `streamable-http`) swaps the single login for `user_clients.UserClients`, which resolves each call to the client of the request's access token `subject`. Tokens live in one folder per Garmin account ID under `GARMIN_MCP_USER_TOKENS_DIR` (default `~/.garmin-mcp/users`). There is no fallback account. It is **not usable until the OAuth provider and sign-in page (parts 2 and 3 of roisnir/garmin_mcp#3) exist**: until then every tool call is refused. Keep per-user state out of module globals.
 
 ## Development Guidelines
 
