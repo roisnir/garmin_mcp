@@ -5,6 +5,7 @@ Tests workout tools using FastMCP integration with mocked Garmin API responses.
 """
 import pytest
 import json
+import copy
 from unittest.mock import Mock, call
 from mcp.server.fastmcp import FastMCP
 
@@ -3781,3 +3782,129 @@ async def test_delete_warns_about_permanence_and_date_check_limits(
         assert "permanent" in text.lower()
         assert "next 365 days" in text
         assert "scheduled seconds ago may be missing" in text
+
+
+async def _upload_and_get_sent(app, client, tool_name, payload):
+    """Run one of the upload paths and return what was sent to Garmin."""
+    client.upload_workout.return_value = {"workoutId": 123}
+    client.client.post.return_value = Mock(status_code=200)
+    arguments = {
+        "upload_workout": {"workout_data": payload},
+        "upload_workouts": {"workouts": [payload]},
+        "schedule_workouts": {"schedules": [{
+            "calendar_date": "2026-10-20", "workout_data": payload
+        }]},
+    }[tool_name]
+
+    await app.call_tool(tool_name, arguments)
+
+    return client.upload_workout.call_args.args[0]
+
+
+def _numbered_step(order, seconds=300):
+    step = _timed_interval_step(
+        {"workoutTargetTypeId": 1, "workoutTargetTypeKey": "no.target"}
+    )
+    del step["targetValueOne"], step["targetValueTwo"]
+    return {**step, "stepOrder": order, "endConditionValue": seconds}
+
+
+@pytest.mark.parametrize("tool_name", ["upload_workout", "upload_workouts", "schedule_workouts"])
+async def test_upload_renumbers_steps_that_share_a_step_order(
+    app_with_workouts, mock_garmin_client, tool_name
+):
+    """Garmin drops steps that share a stepOrder, so both must be sent numbered apart."""
+    payload = _running_workout_with_steps([_numbered_step(1, 600), _numbered_step(1, 700)])
+
+    sent = await _upload_and_get_sent(
+        app_with_workouts, mock_garmin_client, tool_name, payload
+    )
+
+    steps = sent["workoutSegments"][0]["workoutSteps"]
+    assert [(s["stepOrder"], s["endConditionValue"]) for s in steps] == [(1, 600), (2, 700)]
+
+
+@pytest.mark.parametrize("tool_name", ["upload_workout", "upload_workouts", "schedule_workouts"])
+@pytest.mark.parametrize("payload", [
+    {"workoutName": "No segments"},
+    {"workoutName": "No steps", "workoutSegments": [{"segmentOrder": 1}]},
+])
+async def test_upload_sends_data_without_segments_or_steps_unchanged(
+    app_with_workouts, mock_garmin_client, tool_name, payload
+):
+    sent = await _upload_and_get_sent(
+        app_with_workouts, mock_garmin_client, tool_name, copy.deepcopy(payload)
+    )
+
+    assert sent == payload
+
+
+def _group(order, children):
+    return {
+        "type": "RepeatGroupDTO",
+        "stepOrder": order,
+        "numberOfIterations": 3,
+        "endCondition": {"conditionTypeId": 7, "conditionTypeKey": "iterations"},
+        "endConditionValue": 3,
+        "workoutSteps": children,
+    }
+
+
+def _orders(steps):
+    return [
+        (s["stepOrder"], _orders(s["workoutSteps"])) if "workoutSteps" in s else s["stepOrder"]
+        for s in steps
+    ]
+
+
+async def test_upload_numbers_repeat_group_depth_first(app_with_workouts, mock_garmin_client):
+    payload = _running_workout_with_steps([
+        _numbered_step(1),
+        _group(2, [_numbered_step(1), _numbered_step(2)]),
+        _numbered_step(3),
+    ])
+
+    sent = await _upload_and_get_sent(
+        app_with_workouts, mock_garmin_client, "upload_workout", payload
+    )
+
+    assert _orders(sent["workoutSegments"][0]["workoutSteps"]) == [1, (2, [3, 4]), 5]
+
+
+async def test_upload_numbers_segments_with_one_counter(app_with_workouts, mock_garmin_client):
+    payload = _running_workout_with_steps([_numbered_step(1), _numbered_step(2)])
+    second = copy.deepcopy(payload["workoutSegments"][0])
+    payload["workoutSegments"].append({**second, "segmentOrder": 2})
+
+    sent = await _upload_and_get_sent(
+        app_with_workouts, mock_garmin_client, "upload_workout", payload
+    )
+
+    assert [_orders(s["workoutSteps"]) for s in sent["workoutSegments"]] == [[1, 2], [3, 4]]
+
+
+async def test_upload_numbers_steps_from_list_position(app_with_workouts, mock_garmin_client):
+    payload = _running_workout_with_steps([_numbered_step(5, 600), _numbered_step(2, 700)])
+
+    sent = await _upload_and_get_sent(
+        app_with_workouts, mock_garmin_client, "upload_workout", payload
+    )
+
+    steps = sent["workoutSegments"][0]["workoutSteps"]
+    assert [(s["stepOrder"], s["endConditionValue"]) for s in steps] == [(1, 600), (2, 700)]
+
+
+async def test_upload_sends_correctly_numbered_workout_unchanged(
+    app_with_workouts, mock_garmin_client
+):
+    payload = _running_workout_with_steps([
+        _numbered_step(1),
+        _group(2, [_numbered_step(3), _numbered_step(4)]),
+        _numbered_step(5),
+    ])
+
+    sent = await _upload_and_get_sent(
+        app_with_workouts, mock_garmin_client, "upload_workout", copy.deepcopy(payload)
+    )
+
+    assert sent == payload
