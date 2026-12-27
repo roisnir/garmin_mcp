@@ -13,6 +13,7 @@ import os
 import secrets
 import sqlite3
 import time
+from collections.abc import Callable, Iterable
 from urllib.parse import parse_qs, urlsplit
 
 from mcp.server.auth.provider import (
@@ -20,6 +21,7 @@ from mcp.server.auth.provider import (
     AuthorizationCode,
     AuthorizationParams,
     RefreshToken,
+    RegistrationError,
     TokenError,
     construct_redirect_uri,
 )
@@ -28,7 +30,12 @@ from mcp.server.auth.settings import (
     ClientRegistrationOptions,
     RevocationOptions,
 )
-from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth import (
+    InvalidRedirectUriError,
+    OAuthClientInformationFull,
+    OAuthToken,
+)
+from pydantic import AnyUrl, PrivateAttr
 from starlette.responses import PlainTextResponse
 
 from garmin_mcp import token_utils
@@ -42,6 +49,14 @@ _CODE_TTL = 5 * 60
 _ACCESS_TTL = 60 * 60
 # Each refresh issues a new refresh token, so this is the idle limit.
 _REFRESH_TTL = 365 * 24 * 60 * 60
+
+# Claude's callback addresses; any other app has to be added by the owner.
+_CLAUDE_REDIRECT_URIS = (
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+)
+
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 _DEFAULT_DB = "~/.garmin-mcp/oauth.db"
 _DEFAULT_INVITES = "~/.garmin-mcp/invites.txt"
@@ -70,6 +85,10 @@ class SignInExpiredError(RuntimeError):
     """The sign-in request is unknown, already used or too old."""
 
 
+class RedirectNotApprovedError(RuntimeError):
+    """The app's redirect address is no longer approved."""
+
+
 class InviteList:
     """One email per line; ``#`` starts a comment. Read on every check.
 
@@ -89,6 +108,50 @@ class InviteList:
         return email.strip().casefold() in invited - {""}
 
 
+def _is_exact_address(uri: str) -> bool:
+    try:
+        AnyUrl(uri)  # rejects a bad port or host
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
+    return bool(
+        "://" in uri
+        and parts.hostname
+        and "@" not in parts.netloc
+        and not any(c.isspace() or c in "#*" for c in uri)
+        and (parts.scheme != "http" or parts.hostname in _LOOPBACK_HOSTS)
+    )
+
+
+def _approved_redirects(value: str) -> list[str]:
+    """The addresses in the comma-separated setting. Raises ValueError on a bad one."""
+    uris = [item.strip() for item in value.split(",") if item.strip()]
+    for uri in uris:
+        if not _is_exact_address(uri):
+            raise ValueError(
+                f"Invalid address {uri!r} in GARMIN_MCP_ALLOWED_REDIRECT_URIS: give "
+                "exact addresses, separated by commas, without wildcards, user names "
+                "or '#'; http:// is only for localhost"
+            )
+    return uris
+
+
+class _Client(OAuthClientInformationFull):
+    """A registered client that can only be sent to an approved address.
+
+    The SDK redirects errors to any address this accepts, so an unapproved one
+    has to be refused here rather than in ``authorize``.
+    """
+
+    _is_approved: Callable[[AnyUrl], bool] = PrivateAttr()
+
+    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        uri = super().validate_redirect_uri(redirect_uri)
+        if not self._is_approved(uri):
+            raise InvalidRedirectUriError(f"Redirect URI '{uri}' is not approved")
+        return uri
+
+
 def _hash(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
@@ -100,8 +163,19 @@ class GarminOAuthProvider:
     are not: the SDK compares them as plain text.
     """
 
-    def __init__(self, db_path: str, invites: InviteList, public_url: str):
+    def __init__(
+        self,
+        db_path: str,
+        invites: InviteList,
+        public_url: str,
+        extra_redirect_uris: Iterable[str] = (),
+    ):
         self.invites = invites
+        # Parsed, so that only the whole address matches.
+        self._approved = frozenset(
+            str(AnyUrl(uri))
+            for uri in (*_CLAUDE_REDIRECT_URIS, *extra_redirect_uris)
+        )
         self.public_url = public_url.rstrip("/")
         self._db_path = token_utils.resolve_token_path(db_path)
         parent = os.path.dirname(self._db_path)
@@ -127,9 +201,22 @@ class GarminOAuthProvider:
             row = db.execute(
                 "SELECT info FROM clients WHERE client_id = ?", (client_id,)
             ).fetchone()
-        return OAuthClientInformationFull.model_validate_json(row["info"]) if row else None
+        if not row:
+            return None
+        client = _Client.model_validate_json(row["info"])
+        client._is_approved = self.is_approved_redirect
+        return client
+
+    def is_approved_redirect(self, uri: AnyUrl) -> bool:
+        return str(uri) in self._approved
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        uris = client_info.redirect_uris
+        if not uris or not all(map(self.is_approved_redirect, uris)):
+            raise RegistrationError(
+                "invalid_redirect_uri",
+                "This server only accepts approved apps: a redirect address is not approved.",
+            )
         with self._db() as db:
             db.execute(
                 "INSERT INTO clients VALUES (?, ?)",
@@ -174,6 +261,8 @@ class GarminOAuthProvider:
             if not row or not deleted:
                 raise SignInExpiredError("This sign-in has expired. Start again.")
             params = AuthorizationParams.model_validate_json(row["params"])
+            if not self.is_approved_redirect(params.redirect_uri):
+                raise RedirectNotApprovedError("This app is not approved.")
             db.execute("DELETE FROM codes WHERE expires_at < ?", (now,))
             db.execute(
                 "INSERT INTO codes VALUES (?, ?, ?, ?, ?, ?)",
@@ -434,6 +523,7 @@ def from_env() -> GarminOAuthProvider:
         os.getenv("GARMIN_MCP_OAUTH_DB", "").strip() or _DEFAULT_DB,
         InviteList(os.getenv("GARMIN_MCP_INVITE_FILE", "").strip() or _DEFAULT_INVITES),
         public_url,
+        _approved_redirects(os.getenv("GARMIN_MCP_ALLOWED_REDIRECT_URIS", "")),
     )
 
 

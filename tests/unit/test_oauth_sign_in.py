@@ -287,6 +287,137 @@ def test_a_sign_in_request_works_once_and_expires(client, tmp_path, monkeypatch)
         _finish_sign_in(tmp_path, request_id, "alice_id", "alice@example.com")
 
 
+# --- Approved apps ----------------------------------------------------------
+
+
+def _register_redirects(client, *uris):
+    return client.post(
+        "/register",
+        json={"redirect_uris": list(uris), "token_endpoint_auth_method": "none"},
+    )
+
+
+@pytest.mark.parametrize(
+    "uri", [REDIRECT, "https://claude.com/api/mcp/auth_callback"]
+)
+def test_claude_can_register_without_any_setting(client, uri):
+    assert _register_redirects(client, uri).status_code == 201
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://evil.example.com/cb",
+        "https://claude.ai.evil.example.com/api/mcp/auth_callback",
+        "https://evil.example.com/https://claude.ai/api/mcp/auth_callback",
+        "https://claude.ai@evil.example.com/api/mcp/auth_callback",
+        "https://evil@claude.ai/api/mcp/auth_callback",
+        "https://claude.ai./api/mcp/auth_callback",
+        "https://claude.ai:8443/api/mcp/auth_callback",
+        "http://claude.ai/api/mcp/auth_callback",
+        "https://claude.ai/api/mcp/auth_callback/",
+        "https://claude.ai/api/mcp/auth_callback/more",
+        "https://claude.ai/api/mcp/auth_callbac",
+        "https://claude.ai/api/mcp/auth_callback?next=https://evil.example.com",
+        "https://claude.ai/api/mcp/auth_callback#x",
+        "http://localhost/callback",
+        "http://localhost:3118/callback",
+        "http://127.0.0.1:3118/callback",
+    ],
+)
+def test_an_app_that_is_not_approved_cannot_register(client, uri):
+    response = _register_redirects(client, uri)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"] == "invalid_redirect_uri"
+
+
+def test_one_unapproved_address_refuses_the_whole_registration(client, tmp_path):
+    response = _register_redirects(client, REDIRECT, "https://evil.example.com/cb")
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"] == "invalid_redirect_uri"
+    assert "client_id" not in response.json()
+
+
+OTHER_APP = "https://app.example.com/oauth/callback"
+SETTING = "GARMIN_MCP_ALLOWED_REDIRECT_URIS"
+
+
+@pytest.mark.parametrize(
+    "extra_params",
+    [{}, {"code_challenge": None}, {"scope": "nope"}, {"redirect_uri": None}],
+    ids=["valid", "no-challenge", "bad-scope", "implied-redirect"],
+)
+def test_removing_an_address_stops_a_registered_client_at_authorize(
+    server, env, extra_params  # noqa: F811
+):
+    env.setenv(SETTING, OTHER_APP)
+    with TestClient(server(), base_url=BASE) as client:
+        client_id = _register_redirects(client, OTHER_APP).json()["client_id"]
+    env.delenv(SETTING)
+    params = {
+        "response_type": "code", "client_id": client_id, "redirect_uri": OTHER_APP,
+        "code_challenge": "c" * 43, "code_challenge_method": "S256", **extra_params,
+    }
+
+    with TestClient(server(), base_url=BASE) as client:
+        response = client.get(
+            "/authorize",
+            params={k: v for k, v in params.items() if v is not None},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 400, response.headers.get("location")
+    assert "location" not in response.headers  # never sent to the removed address
+    assert response.json()["error"] == "invalid_request"
+
+
+def test_removing_an_address_stops_a_sign_in_already_started(
+    server, env, tmp_path  # noqa: F811
+):
+    env.setenv(SETTING, OTHER_APP)
+    with TestClient(server(), base_url=BASE) as client:
+        client_id = _register_redirects(client, OTHER_APP).json()["client_id"]
+        response = client.get(
+            "/authorize",
+            params={"response_type": "code", "client_id": client_id,
+                    "redirect_uri": OTHER_APP, "code_challenge": "c" * 43},
+            follow_redirects=False,
+        )
+    page = urlsplit(response.headers["location"])
+    request_id = parse_qs(page.query)["request"][0]
+    env.delenv(SETTING)
+
+    with pytest.raises(oauth_provider.RedirectNotApprovedError):
+        oauth_provider.from_env().complete_sign_in(
+            request_id, "alice_id", "alice@example.com"
+        )
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [OTHER_APP, "http://localhost:3118/callback", "http://[::1]:3118/callback",
+     "cursor://anysphere.cursor-mcp/oauth/callback"],
+)
+def test_an_address_the_owner_added_can_sign_in(server, env, uri):  # noqa: F811
+    env.setenv(SETTING, f" https://one.example.com/cb, {uri},")
+
+    with TestClient(server(), base_url=BASE) as client:
+        assert _register_redirects(client, uri, REDIRECT).status_code == 201
+        client_id = _register_redirects(client, uri).json()["client_id"]
+        response = client.get(
+            "/authorize",
+            params={"response_type": "code", "client_id": client_id,
+                    "redirect_uri": uri, "code_challenge": "c" * 43},
+            follow_redirects=False,
+        )
+        other_port = _register_redirects(client, "http://localhost:9999/callback")
+
+    assert urlsplit(response.headers["location"]).path == "/signin"
+    assert other_port.status_code == 400
+
+
 # --- Invite list ------------------------------------------------------------
 
 
@@ -387,6 +518,25 @@ def test_no_code_or_token_is_stored_in_the_clear_or_logged(
         ("GARMIN_MCP_HTTP_TOKEN", "shared", "GARMIN_MCP_HTTP_TOKEN"),
         ("GARMIN_MCP_PATH", "/token", "GARMIN_MCP_PATH"),
         ("GARMIN_MCP_PATH", "/signin", "GARMIN_MCP_PATH"),
+        *(
+            (SETTING_NAME, value, SETTING_NAME)
+            for SETTING_NAME in ["GARMIN_MCP_ALLOWED_REDIRECT_URIS"]
+            for value in [
+                "app.example.com/cb",
+                "localhost:3118/callback",
+                "/oauth/callback",
+                "https://",
+                "http://app.example.com/cb",
+                "http://localhost.evil.example.com/cb",
+                "https://*.example.com/cb",
+                "https://user@app.example.com/cb",
+                "https://app.example.com/cb#x",
+                "https://app.example.com/cb https://two.example.com/cb",
+                "https://app.example.com:99999/cb",
+                "https://[oops/cb",
+                "https://app.example.com/cb,nonsense",
+            ]
+        ),
     ],
 )
 def test_unsafe_configuration_stops_the_server(env, capsys, name, value, message):  # noqa: F811

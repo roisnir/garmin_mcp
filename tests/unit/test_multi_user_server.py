@@ -30,7 +30,7 @@ def env(monkeypatch, tmp_path):
     for name in (
         "GARMIN_MCP_HOST", "GARMIN_MCP_PORT", "GARMIN_MCP_PATH", "GARMIN_MCP_HTTP_TOKEN",
         "GARMIN_TOOL_PROFILE", "GARMIN_ENABLED_TOOLS", "GARMIN_DISABLED_TOOLS",
-        "GARMIN_FIT_DOWNLOAD_DIR",
+        "GARMIN_FIT_DOWNLOAD_DIR", "GARMIN_MCP_ALLOWED_REDIRECT_URIS",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GARMIN_MCP_MULTI_USER", "true")
@@ -65,11 +65,11 @@ async def _access_token(tmp_path, user_id):
         invites.write(email + "\n")
     provider = oauth_provider.from_env()
     client = OAuthClientInformationFull(
-        client_id="claude", redirect_uris=["https://claude.ai/cb"]
+        client_id="claude", redirect_uris=["https://claude.ai/api/mcp/auth_callback"]
     )
     page = await provider.authorize(client, AuthorizationParams(
         state=None, scopes=None, code_challenge="c",
-        redirect_uri="https://claude.ai/cb", redirect_uri_provided_explicitly=True,
+        redirect_uri="https://claude.ai/api/mcp/auth_callback", redirect_uri_provided_explicitly=True,
     ))
     request_id = parse_qs(urlsplit(page).query)["request"][0]
     back = provider.complete_sign_in(request_id, user_id, email)

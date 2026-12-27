@@ -160,7 +160,7 @@ This saves OAuth tokens to `~/.garminconnect` so the MCP server can start withou
 
 ### Multi-user mode
 
-`GARMIN_MCP_MULTI_USER=true` (off by default; needs stateless `streamable-http`) swaps the single login for `user_clients.UserClients`, which resolves each call to the client of the request's access token `subject`. Tokens live in one folder per Garmin account ID under `GARMIN_MCP_USER_TOKENS_DIR` (default `~/.garmin-mcp/users`). There is no fallback account. `oauth_provider.GarminOAuthProvider` backs the MCP SDK's OAuth endpoints, and checks the invite list on every request. It is **not usable until the sign-in page (roisnir/garmin_mcp#24) exists**: until then nobody can finish signing in. Keep per-user state out of module globals.
+`GARMIN_MCP_MULTI_USER=true` (off by default; needs stateless `streamable-http`) swaps the single login for `user_clients.UserClients`, which resolves each call to the client of the request's access token `subject`. Tokens live in one folder per Garmin account ID under `GARMIN_MCP_USER_TOKENS_DIR` (default `~/.garmin-mcp/users`). There is no fallback account. `oauth_provider.GarminOAuthProvider` backs the MCP SDK's OAuth endpoints, accepts only approved redirect addresses, and checks the invite list on every request. It is **not usable until the sign-in page (roisnir/garmin_mcp#24) exists**: until then nobody can finish signing in. Keep per-user state out of module globals.
 
 ## Development Guidelines
 

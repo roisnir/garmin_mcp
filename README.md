@@ -689,6 +689,7 @@ By default the server communicates over **stdio**, which is what Claude Desktop,
 - `GARMIN_MCP_PUBLIC_URL`: the `https://` address people reach the server at. Required in multi-user mode.
 - `GARMIN_MCP_INVITE_FILE`: the invite list in multi-user mode (default `~/.garmin-mcp/invites.txt`).
 - `GARMIN_MCP_OAUTH_DB`: where multi-user mode keeps registered clients and sign-ins (default `~/.garmin-mcp/oauth.db`).
+- `GARMIN_MCP_ALLOWED_REDIRECT_URIS`: redirect addresses of apps, besides Claude, that may sign in to multi-user mode (comma-separated, default none). See [Multi-user mode](#multi-user-mode-not-usable-yet).
 
 ```bash
 GARMIN_MCP_TRANSPORT=streamable-http garmin-mcp
@@ -714,6 +715,19 @@ user who signed in. **Nobody can finish signing in yet** (the sign-in page is
   token gets `401`. It serves `/authorize`, `/token`, `/register`, `/revoke`
   and the `/.well-known/` discovery documents next to the MCP path, so a
   reverse proxy has to pass those through too.
+- Only approved apps can sign in. By default that is Claude's hosted apps, by
+  their exact callback addresses `https://claude.ai/api/mcp/auth_callback` and
+  `https://claude.com/api/mcp/auth_callback`. A client that lists any other
+  address cannot register.
+- To allow another app, add its exact redirect address to
+  `GARMIN_MCP_ALLOWED_REDIRECT_URIS`, several separated by commas. There are no
+  wildcards or prefixes: scheme, host, port, path and query all have to match.
+  Apps on a person's own computer (`http://localhost...`, such as Claude Code)
+  are refused unless added, with the port they use. An invalid value stops the
+  server from starting.
+- Removing an address takes effect after a restart, also for clients already
+  registered: they can no longer start or finish a sign-in. It does not end
+  sign-ins already completed.
 - Only invited people can sign in. Put one Garmin email per line in
   `GARMIN_MCP_INVITE_FILE` (`#` starts a comment). Changes apply at once:
   removing someone blocks their next request. No file means nobody is invited.
