@@ -38,6 +38,7 @@ from garmin_mcp import courses
 from garmin_mcp import activity_analysis
 from garmin_mcp import calendar_events
 from garmin_mcp import user_clients
+from garmin_mcp import oauth_provider
 from garmin_mcp.tool_annotations import annotations_for
 from garmin_mcp.tool_profiles import resolve_tool_profile
 from garmin_mcp.write_errors import _upstream
@@ -510,6 +511,22 @@ def _resolve_multi_user(transport: str, stateless_http: bool) -> bool:
     return True
 
 
+def _resolve_oauth_provider(http_path: str):
+    """The OAuth provider for multi-user mode. Raises ValueError on a bad setup."""
+    from garmin_mcp import http_auth
+
+    if http_auth.resolve_http_token():
+        raise ValueError(
+            "GARMIN_MCP_HTTP_TOKEN cannot be used with GARMIN_MCP_MULTI_USER: "
+            "each user signs in instead. Unset it."
+        )
+    if http_path in oauth_provider.RESERVED_PATHS:
+        raise ValueError(
+            f"GARMIN_MCP_PATH must not be '{http_path}' (reserved for signing in)"
+        )
+    return oauth_provider.from_env()
+
+
 def _signed_in_only(fn):
     """Refuse a tool call without a signed-in user, even one not using Garmin."""
 
@@ -830,6 +847,7 @@ def main():
         stateless_http = _resolve_stateless_http()
         multi_user = _resolve_multi_user(transport, stateless_http)
         is_cn = _resolve_is_cn() if multi_user else False
+        provider = _resolve_oauth_provider(http_path) if multi_user else None
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
@@ -872,6 +890,12 @@ def main():
     # host/port only matter for the HTTP transports; stdio ignores them.
     # streamable_http_path/sse_path make the HTTP endpoint mount at http_path
     # (default "/mcp"); stdio ignores host/port/path.
+    auth_options = {}
+    if multi_user:
+        auth_options = {
+            "auth_server_provider": provider,
+            "auth": oauth_provider.auth_settings(provider.public_url, http_path),
+        }
     fastmcp = FastMCP(
         "Garmin Connect v1.0",
         host=http_host,
@@ -879,6 +903,7 @@ def main():
         streamable_http_path=http_path,
         sse_path=http_path,
         stateless_http=stateless_http,
+        **auth_options,
     )
     app = _ToolFilter(
         fastmcp,
@@ -889,8 +914,8 @@ def main():
     )
     if multi_user:
         print(
-            "Multi-user mode: signing in is not available yet, so every tool "
-            "call is refused.",
+            "Multi-user mode: the sign-in page is not available yet, so nobody "
+            "can finish signing in.",
             file=sys.stderr,
         )
     if profile_tools is not None:
@@ -975,7 +1000,7 @@ def main():
                 "/healthz and /readyz stay open.",
                 file=sys.stderr,
             )
-        elif not http_auth.is_loopback(http_host):
+        elif not multi_user and not http_auth.is_loopback(http_host):
             print(http_auth.exposure_warning(http_host, http_port), file=sys.stderr)
 
         mode = " (stateless)" if stateless_http and transport == "streamable-http" else ""

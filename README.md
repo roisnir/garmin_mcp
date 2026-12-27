@@ -686,6 +686,9 @@ By default the server communicates over **stdio**, which is what Claude Desktop,
 - `GARMIN_MCP_CALL_TIMEOUT`: per-request timeout in seconds for calls to Garmin (default `90`). Garmin's API occasionally stalls a single request indefinitely; without this bound the call hangs until the MCP client's own timeout fires and reports the whole server as unresponsive. On timeout the tool returns a clear, retry-able error instead. Set to `0` to disable the bound.
 - `GARMIN_MCP_MULTI_USER`: set to `true` to keep a separate Garmin account per signed-in user (default `false`). **Not usable yet**, see [Multi-user mode](#multi-user-mode-not-usable-yet).
 - `GARMIN_MCP_USER_TOKENS_DIR`: base folder for per-user Garmin tokens in multi-user mode (default `~/.garmin-mcp/users`).
+- `GARMIN_MCP_PUBLIC_URL`: the `https://` address people reach the server at. Required in multi-user mode.
+- `GARMIN_MCP_INVITE_FILE`: the invite list in multi-user mode (default `~/.garmin-mcp/invites.txt`).
+- `GARMIN_MCP_OAUTH_DB`: where multi-user mode keeps registered clients and sign-ins (default `~/.garmin-mcp/oauth.db`).
 
 ```bash
 GARMIN_MCP_TRANSPORT=streamable-http garmin-mcp
@@ -700,13 +703,22 @@ When an HTTP transport is selected:
 #### Multi-user mode (not usable yet)
 
 `GARMIN_MCP_MULTI_USER=true` makes each request use the Garmin account of the
-user who signed in. **There is no way to sign in yet** (the sign-in server and
-page are still to come, see
-[#3](https://github.com/roisnir/garmin_mcp/issues/3)), so turning it on refuses
-every tool call. Leave it off.
+user who signed in. **Nobody can finish signing in yet** (the sign-in page is
+[#24](https://github.com/roisnir/garmin_mcp/issues/24)), so leave it off.
 
-- It requires `GARMIN_MCP_TRANSPORT=streamable-http` and
-  `GARMIN_MCP_STATELESS_HTTP=true`; the server refuses to start otherwise.
+- It requires `GARMIN_MCP_TRANSPORT=streamable-http`,
+  `GARMIN_MCP_STATELESS_HTTP=true` and `GARMIN_MCP_PUBLIC_URL`, and refuses
+  `GARMIN_MCP_HTTP_TOKEN`; the server does not start otherwise.
+- The server is its own OAuth server: clients such as Claude find it, register
+  and ask the user to sign in without any setup. A request without a valid
+  token gets `401`. It serves `/authorize`, `/token`, `/register`, `/revoke`
+  and the `/.well-known/` discovery documents next to the MCP path, so a
+  reverse proxy has to pass those through too.
+- Only invited people can sign in. Put one Garmin email per line in
+  `GARMIN_MCP_INVITE_FILE` (`#` starts a comment). Changes apply at once:
+  removing someone blocks their next request. No file means nobody is invited.
+- A client's access lasts an hour and renews silently. A connection unused for a
+  year has to sign in again. Disconnecting revokes its tokens.
 - Tokens are stored in one folder per Garmin account ID under
   `GARMIN_MCP_USER_TOKENS_DIR`, readable only by the user running the server.
   Give each service its own folder: refresh locking does not span processes.
@@ -715,6 +727,8 @@ every tool call. Leave it off.
   for a Garmin login.
 
 #### Protecting the HTTP endpoint
+
+This section is for single-account mode; multi-user mode uses sign-in instead.
 
 The HTTP transports expose full read/write access to the Garmin account, so
 the server binds to loopback by default. For anything reachable from other

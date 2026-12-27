@@ -1,23 +1,26 @@
 """GARMIN_MCP_MULTI_USER on the real HTTP app (#22). Offline: Garmin is faked.
 
-Signing in arrives in part 2, so a test header stands in for the access token.
+Tokens come straight from the provider; test_oauth_sign_in.py covers getting one.
 """
 
 import asyncio
 import json
 import threading
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from mcp.server.auth.provider import AuthorizationParams
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.auth import OAuthClientInformationFull
 from sse_starlette.sse import AppStatus
 from starlette.testclient import TestClient
 
 import garmin_mcp
-from garmin_mcp import user_clients
+from garmin_mcp import oauth_provider, user_clients
 from garmin_mcp.user_clients import UserClients
-from tests.unit.test_user_clients import FakeGarmin, signed_in, signed_in_garmin
+from tests.unit.test_user_clients import FakeGarmin, signed_in_garmin
 
 
 @pytest.fixture
@@ -35,6 +38,9 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("GARMIN_MCP_TRANSPORT", "streamable-http")
     monkeypatch.setenv("GARMIN_MCP_USER_TOKENS_DIR", str(tmp_path / "users"))
     monkeypatch.setenv("GARMIN_FIT_CONFIG", str(tmp_path / "fit.json"))
+    monkeypatch.setenv("GARMIN_MCP_PUBLIC_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("GARMIN_MCP_OAUTH_DB", str(tmp_path / "oauth.db"))
+    monkeypatch.setenv("GARMIN_MCP_INVITE_FILE", str(tmp_path / "invites.txt"))
     monkeypatch.setattr(user_clients, "Garmin", FakeGarmin)
     # The single global account must never be logged in to in this mode.
     monkeypatch.setattr(
@@ -49,23 +55,33 @@ def _build_app(monkeypatch):
         FastMCP, "run", lambda self, **_: built.update(app=self.streamable_http_app())
     )
     garmin_mcp.main()
-    app = built["app"]
-
-    async def with_test_user(scope, receive, send):
-        user = dict(scope.get("headers") or ()).get(b"x-test-user")
-        if user is None:
-            return await app(scope, receive, send)
-        with signed_in(user.decode()):
-            await app(scope, receive, send)
-
-    with_test_user.starlette = app
-    return with_test_user
+    return built["app"]
 
 
-def _request(name, arguments=None, user=None):
+async def _access_token(tmp_path, user_id):
+    """Sign ``user_id`` in the way the sign-in page will."""
+    email = f"{user_id}@example.com"
+    with open(tmp_path / "invites.txt", "a") as invites:
+        invites.write(email + "\n")
+    provider = oauth_provider.from_env()
+    client = OAuthClientInformationFull(
+        client_id="claude", redirect_uris=["https://claude.ai/cb"]
+    )
+    page = await provider.authorize(client, AuthorizationParams(
+        state=None, scopes=None, code_challenge="c",
+        redirect_uri="https://claude.ai/cb", redirect_uri_provided_explicitly=True,
+    ))
+    request_id = parse_qs(urlsplit(page).query)["request"][0]
+    back = provider.complete_sign_in(request_id, user_id, email)
+    code = parse_qs(urlsplit(back).query)["code"][0]
+    loaded = await provider.load_authorization_code(client, code)
+    return (await provider.exchange_authorization_code(client, loaded)).access_token
+
+
+def _request(name, arguments=None, token=None):
     headers = {"Accept": "application/json, text/event-stream", "Host": "127.0.0.1:8000"}
-    if user:
-        headers["X-Test-User"] = user
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     body = {
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": name, "arguments": arguments or {}},
@@ -78,10 +94,6 @@ def _result_text(response):
     return json.loads(data[len("data:"):])["result"]["content"][0]["text"]
 
 
-def _call_tool(client, name, arguments=None, user=None):
-    return _result_text(client.post(**_request(name, arguments, user)))
-
-
 def _sign_in(tmp_path, **accounts):
     clients = UserClients(str(tmp_path / "users"))
     for user_id, owner in accounts.items():
@@ -92,12 +104,14 @@ def test_every_tool_call_without_a_user_is_refused(env, tmp_path):
     _sign_in(tmp_path, alice_id="Alice")
 
     with TestClient(_build_app(env)) as client:
-        account_tool = _call_tool(client, "get_full_name")
+        account_tool = client.post(**_request("get_full_name"))
         # Never touches Garmin, but writes server configuration.
-        offline_tool = _call_tool(client, "set_fit_download_dir", {"path": str(tmp_path)})
+        offline_tool = client.post(
+            **_request("set_fit_download_dir", {"path": str(tmp_path)})
+        )
 
-    assert "Not signed in" in account_tool and "Alice" not in account_tool
-    assert "Not signed in" in offline_tool
+    assert account_tool.status_code == 401 and "Alice" not in account_tool.text
+    assert offline_tool.status_code == 401
     assert not (tmp_path / "fit.json").exists()
 
 
@@ -113,30 +127,30 @@ async def test_each_request_is_served_from_its_own_users_account(env, tmp_path):
 
     env.setattr(user_clients, "Garmin", AliceIsSlow)
     app = _build_app(env)
+    alice_token = await _access_token(tmp_path, "alice_id")
+    bob_token = await _access_token(tmp_path, "bob_id")
+    carol_token = await _access_token(tmp_path, "carol_id")  # no Garmin tokens stored
 
-    async with app.starlette.router.lifespan_context(app.starlette):
+    async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
 
-            async def call(user=None):
-                response = await client.post(**_request("get_full_name", user=user))
+            async def call(token):
+                response = await client.post(**_request("get_full_name", token=token))
                 return _result_text(response)
 
-            alice_pending = asyncio.create_task(call("alice_id"))
-            bob = await asyncio.wait_for(call("bob_id"), 5)
+            alice_pending = asyncio.create_task(call(alice_token))
+            bob = await asyncio.wait_for(call(bob_token), 5)
             assert not alice_pending.done()
             bob_done.set()
             alice = await alice_pending
-            unknown = await call("carol_id")
-            anonymous = await call()
+            unknown = await call(carol_token)
 
     assert "Bob" in bob and "Alice" not in bob
     assert "Alice" in alice and "Bob" not in alice
     assert "No usable Garmin tokens" in unknown
-    assert "Not signed in" in anonymous
-    for refused in (unknown, anonymous):
-        assert "Alice" not in refused and "Bob" not in refused
+    assert "Alice" not in unknown and "Bob" not in unknown
 
 
 def test_readyz_does_not_wait_for_a_global_login(env):
