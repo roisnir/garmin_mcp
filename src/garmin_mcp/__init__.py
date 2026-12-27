@@ -37,6 +37,7 @@ from garmin_mcp import workout_builders
 from garmin_mcp import courses
 from garmin_mcp import activity_analysis
 from garmin_mcp import calendar_events
+from garmin_mcp import user_clients
 from garmin_mcp.tool_annotations import annotations_for
 from garmin_mcp.tool_profiles import resolve_tool_profile
 from garmin_mcp.write_errors import _upstream
@@ -484,6 +485,42 @@ def _resolve_stateless_http() -> bool:
     )
 
 
+def _resolve_multi_user(transport: str, stateless_http: bool) -> bool:
+    """Read GARMIN_MCP_MULTI_USER. Raises ValueError on an unsafe combination.
+
+    Stateless streamable-http is the only setup where every request carries its
+    own identity. SSE and stateful sessions run tools in the context of the
+    request that opened the connection.
+    """
+    raw = os.getenv("GARMIN_MCP_MULTI_USER", "").strip().lower()
+    if raw in _FALSE_VALUES:
+        return False
+    if raw not in _TRUE_VALUES:
+        raise ValueError(
+            f"Invalid GARMIN_MCP_MULTI_USER {raw!r}; expected true or false"
+        )
+    if transport != "streamable-http":
+        raise ValueError(
+            "GARMIN_MCP_MULTI_USER requires GARMIN_MCP_TRANSPORT=streamable-http"
+        )
+    if not stateless_http:
+        raise ValueError(
+            "GARMIN_MCP_MULTI_USER requires GARMIN_MCP_STATELESS_HTTP=true"
+        )
+    return True
+
+
+def _signed_in_only(fn):
+    """Refuse a tool call without a signed-in user, even one not using Garmin."""
+
+    @functools.wraps(fn)
+    async def guarded(*args, **kwargs):
+        user_clients.signed_in_user()
+        return await fn(*args, **kwargs)
+
+    return guarded
+
+
 def _off_event_loop(fn):
     """Run a tool body on a worker thread so it cannot block the event loop.
 
@@ -515,8 +552,9 @@ class _ToolFilter:
     attribute access (``run``, ``resource``, ...) passes through to the app.
     """
 
-    def __init__(self, app, enabled, disabled, profile=None):
+    def __init__(self, app, enabled, disabled, profile=None, guard=None):
         self._app = app
+        self._guard = guard  # wraps every registered tool body
         self._enabled = enabled
         self._disabled = disabled
         self._profile = profile  # None = every tool; else the profile's names
@@ -557,7 +595,7 @@ class _ToolFilter:
                 else:
                     kwargs.setdefault("annotations", annotations)
                 decorator = self._app.tool(*args, **kwargs)
-                decorator(_off_event_loop(fn))
+                decorator(_off_event_loop(self._guard(fn) if self._guard else fn))
                 return fn
             return fn  # skip registration; tool never reaches the LLM
 
@@ -790,6 +828,8 @@ def main():
         enabled_tools, disabled_tools = _resolve_tool_filters()
         transport, http_host, http_port, http_path = _parse_transport_config()
         stateless_http = _resolve_stateless_http()
+        multi_user = _resolve_multi_user(transport, stateless_http)
+        is_cn = _resolve_is_cn() if multi_user else False
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
@@ -800,9 +840,15 @@ def main():
     # invoked. 90s comfortably covers a normal slow login while still
     # failing well before a client's own initialize timeout would matter
     # again on a later call.
-    pending_client = _PendingGarminClient(timeout=90.0)
-    pending_client.start(lambda: init_api(email, password))
-    garmin_client = _GarminProxy(pending_client)
+    if multi_user:
+        # No global account: each call resolves to the signed-in user's client.
+        garmin_client = _GarminProxy(
+            user_clients.UserClients(user_clients.users_root(), is_cn=is_cn)
+        )
+    else:
+        pending_client = _PendingGarminClient(timeout=90.0)
+        pending_client.start(lambda: init_api(email, password))
+        garmin_client = _GarminProxy(pending_client)
 
     # Configure all modules with the Garmin client
     activity_management.configure(garmin_client)
@@ -834,7 +880,19 @@ def main():
         sse_path=http_path,
         stateless_http=stateless_http,
     )
-    app = _ToolFilter(fastmcp, enabled_tools, disabled_tools, profile_tools)
+    app = _ToolFilter(
+        fastmcp,
+        enabled_tools,
+        disabled_tools,
+        profile_tools,
+        guard=_signed_in_only if multi_user else None,
+    )
+    if multi_user:
+        print(
+            "Multi-user mode: signing in is not available yet, so every tool "
+            "call is refused.",
+            file=sys.stderr,
+        )
     if profile_tools is not None:
         profile_name = os.getenv("GARMIN_TOOL_PROFILE", "").strip().lower()
         print(
@@ -900,6 +958,8 @@ def main():
         # Readiness: Garmin login has succeeded, tool calls can work.
         @fastmcp.custom_route("/readyz", methods=["GET"])
         async def readyz(_request: "Request") -> "JSONResponse":
+            if multi_user:
+                return JSONResponse({"status": "ready"})
             status_code, body = _readiness(pending_client)
             return JSONResponse(body, status_code=status_code)
 
