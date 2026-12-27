@@ -220,13 +220,31 @@ def test_disconnecting_revokes_every_token_of_that_sign_in(client, tmp_path, rev
     other = _sign_in(client, tmp_path, "bob_id", "bob@example.com")
 
     response = client.post("/revoke", data={
-        "client_id": grant["client_id"], "client_secret": "", "token": grant[revoked],
+        "client_id": grant["client_id"], "token": grant[revoked],
     })
 
     assert response.status_code == 200, response.text
     _assert_refused(_call(client, grant["access_token"]))
     assert _refresh(client, grant).json()["error"] == "invalid_grant"
     assert "bob_id" in _result_text(_call(client, other["access_token"]))
+
+
+def test_a_client_with_a_secret_must_send_it_to_revoke(client, tmp_path):
+    registered = client.post("/register", json={"redirect_uris": [REDIRECT]}).json()
+    client_id, secret = registered["client_id"], registered["client_secret"]
+    request_id, verifier = _authorize(client, client_id)
+    code = _finish_sign_in(tmp_path, request_id, "alice_id", "alice@example.com")
+    access = _token(
+        client, client_id, grant_type="authorization_code", code=code,
+        code_verifier=verifier, redirect_uri=REDIRECT, client_secret=secret,
+    ).json()["access_token"]
+    form = {"client_id": client_id, "token": access}
+
+    assert client.post("/revoke", data=form).status_code == 401
+    assert client.post("/revoke", data={**form, "client_secret": "x"}).status_code == 401
+    assert "alice_id" in _result_text(_call(client, access))
+    assert client.post("/revoke", data={**form, "client_secret": secret}).status_code == 200
+    _assert_refused(_call(client, access))
 
 
 def test_another_client_cannot_use_a_code_or_refresh_token(client, tmp_path):

@@ -13,7 +13,7 @@ import os
 import secrets
 import sqlite3
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -29,6 +29,7 @@ from mcp.server.auth.settings import (
     RevocationOptions,
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from starlette.responses import PlainTextResponse
 
 from garmin_mcp import token_utils
 
@@ -359,6 +360,59 @@ class GarminOAuthProvider:
             ).fetchone()
         if row:
             self._end_grant(row["grant_id"])
+
+
+_MAX_REVOKE_BODY = 64 * 1024
+
+
+class _PublicClientRevocation:
+    """Let a client without a secret revoke its tokens.
+
+    The SDK's /revoke handler insists on a ``client_secret`` field even from a
+    client that has none, so add an empty one when it is missing. The SDK still
+    authenticates the client.
+    """
+
+    def __init__(self, app):
+        self._app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/revoke" or scope["method"] != "POST":
+            return await self._app(scope, receive, send)
+        body, more = b"", True
+        while more and len(body) <= _MAX_REVOKE_BODY:
+            message = await receive()
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+        if more or len(body) > _MAX_REVOKE_BODY:
+            response = PlainTextResponse("Request body too large", status_code=413)
+            return await response(scope, receive, send)
+        if b"client_secret" not in parse_qs(body, keep_blank_values=True):
+            body += b"&client_secret="
+        headers = [(k, v) for k, v in scope["headers"] if k.lower() != b"content-length"]
+        headers.append((b"content-length", str(len(body)).encode()))
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self._app({**scope, "headers": headers}, replay, send)
+
+
+def install_public_client_revocation(fastmcp) -> None:
+    """Apply ``_PublicClientRevocation`` to fastmcp's streamable HTTP app."""
+    builder = fastmcp.streamable_http_app
+
+    def build():
+        app = builder()
+        app.add_middleware(_PublicClientRevocation)
+        return app
+
+    fastmcp.streamable_http_app = build
 
 
 def from_env() -> GarminOAuthProvider:

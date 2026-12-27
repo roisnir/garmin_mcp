@@ -905,6 +905,8 @@ def main():
         stateless_http=stateless_http,
         **auth_options,
     )
+    if multi_user:
+        oauth_provider.install_public_client_revocation(fastmcp)
     app = _ToolFilter(
         fastmcp,
         enabled_tools,
