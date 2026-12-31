@@ -504,8 +504,11 @@ async def test_upload_course_takes_exactly_one_input(
 
 
 @pytest.mark.asyncio
+# Short ids: pytest would otherwise put the whole payload in the test's name.
 @pytest.mark.parametrize(
-    "content", ["x" * (5 * 1024 * 1024 + 1), "é" * (3 * 1024 * 1024)]
+    "content",
+    ["x" * (5 * 1024 * 1024 + 1), "é" * (3 * 1024 * 1024)],
+    ids=["one-byte-over", "over-in-bytes-not-characters"],
 )
 async def test_upload_course_limits_content_to_5_mb(
     app_with_courses, mock_garmin_client, content
