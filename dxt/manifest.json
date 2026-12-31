@@ -153,11 +153,11 @@
     },
     {
       "name": "download_activity_file",
-      "description": "Download an activity and save it to disk as a file."
+      "description": "Download an activity and keep it on the server as a file."
     },
     {
       "name": "download_course_gpx",
-      "description": "Download a Garmin Connect course as a GPX file."
+      "description": "Download a Garmin Connect course as a GPX file kept on the server."
     },
     {
       "name": "download_workout",
@@ -668,10 +668,6 @@
       "description": "Set blood pressure values"
     },
     {
-      "name": "set_fit_download_dir",
-      "description": "Set and persist the default directory for downloaded activity files."
-    },
-    {
       "name": "set_heart_rate_zones",
       "description": "Set an account-level heart-rate training-zone configuration for one sport."
     },
@@ -705,7 +701,7 @@
     },
     {
       "name": "upload_course",
-      "description": "Upload a GPX file as a Garmin Connect Course."
+      "description": "Upload a GPX route as a Garmin Connect Course."
     },
     {
       "name": "upload_workout",

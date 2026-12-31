@@ -25,7 +25,7 @@ Garmin's API is accessed via the awesome [python-garminconnect](https://github.c
 
 ### Tool Coverage
 
-This MCP server registers **164 tools** across 16 functional modules using [python-garminconnect](https://github.com/cyberjunky/python-garminconnect) (v0.3.22):
+This MCP server registers **163 tools** across 16 functional modules using [python-garminconnect](https://github.com/cyberjunky/python-garminconnect) (v0.3.22):
 
 - ✅ Activity Management (23 tools) - includes write tools for type, description, event type, perceived effort, feel, and exercise sets
 - ✅ Health & Wellness (33 tools) - includes custom lightweight summary tools
@@ -41,7 +41,7 @@ This MCP server registers **164 tools** across 16 functional modules using [pyth
 - ✅ High-Level Workout Builders (8 tools) - preview, create and schedule workouts without writing JSON
 - ✅ Courses (5 tools) - list / get details / upload GPX as course / download GPX / delete course
 - ✅ Activity Analysis (4 tools) - FIT file parsing, resampled FIT streams, Power Duration Curve; requires power meter and/or Di2
-- ✅ Activity File Downloads (2 tools) - download activity files in FIT, GPX, TCX, or CSV format
+- ✅ Activity File Downloads (1 tool) - download activity files in FIT, GPX, TCX, or CSV format
 - ✅ Data Management (3 tools) - upload body composition, hydration, and blood pressure
 - ✅ Calendar Events (1 tool) - scheduled activities, workouts, and events
 
@@ -85,20 +85,28 @@ Each item in the `gear` array returned by `get_gear` includes a `notes` field
 containing the free-text Notes value shown in Garmin Connect. Gear without a
 Notes value returns `null`; all existing gear fields remain unchanged.
 
-### Activity File Downloads
+### Activity and Course Files
 
-Two tools let you download a raw activity file to disk:
+**No tool takes a path.** The server builds every path itself, and each user has
+their own folder:
 
-- **`download_activity_file(activity_id, format="fit", output_dir=None)`** — downloads the activity and saves it to the configured directory. `format` accepts `fit` (default), `gpx`, `tcx`, or `csv`.
-- **`set_fit_download_dir(path)`** — sets and persists the default download directory (written to the config file).
+- **`download_activity_file(activity_id, format="fit")`** saves
+  `activity-<id>.<fit|gpx|tcx|csv>`.
+- **`download_course_gpx(course_id)`** saves `course-<id>.gpx`.
+- **`upload_course(gpx_content=..., saved_file=...)`** takes exactly one of the
+  GPX text itself (up to 5 MB) or the name of a `.gpx` you downloaded earlier.
 
-**Where files are saved (precedence):**
+The files are kept on the machine running the server, in
+`<data folder>/files/<Garmin account id>/`, readable only by the user running
+the server. Single-account and stdio mode use one folder, `files/local/`, so
+with the defaults a download lands in `~/.garmin-mcp/files/local/`. The tools
+reply with the file name, not the path. Downloading again replaces the file.
 
-1. `output_dir` argument — one-off override, not persisted.
-2. `GARMIN_FIT_DOWNLOAD_DIR` environment variable.
-3. Persisted config set via `set_fit_download_dir`.
+The data folder is `GARMIN_MCP_DATA_DIR` (default `~/.garmin-mcp`), a server
+setting that clients cannot change.
 
-**First-run behavior:** if no directory is configured, `download_activity_file` returns `status: "needs_setup"`. The assistant will ask where you want to save files (suggesting the current directory as default), call `set_fit_download_dir` to persist your choice, and then retry the download automatically.
+`GARMIN_FIT_DOWNLOAD_DIR`, `GARMIN_FIT_CONFIG` and the `set_fit_download_dir`
+tool are gone.
 
 ### Strength Exercise Sets
 
@@ -149,7 +157,7 @@ If you need any of these endpoints, please [open an issue](https://github.com/Ta
 
 ## Tool Filtering
 
-This server registers 164 tools by default, which is a lot of context for an
+This server registers 163 tools by default, which is a lot of context for an
 LLM to carry in every session. You can expose only the tools you need with
 three optional environment variables:
 
@@ -666,9 +674,8 @@ Your Garmin Connect credentials are read from environment variables:
 - `GARMIN_PASSWORD`: Your Garmin Connect password
 - `GARMIN_PASSWORD_FILE`: Path to a file containing your Garmin Connect password
 - `GARMIN_IS_CN`: Set to `true` to use Garmin Connect China (garmin.cn) instead of the international version (default: `false`)
-- `GARMIN_FIT_DOWNLOAD_DIR`: Default directory for downloaded activity files. When set, skips the first-run setup prompt in `download_activity_file`.
+- `GARMIN_MCP_DATA_DIR`: where downloaded activity and course files are kept, in a folder per user (default `~/.garmin-mcp`). See [Activity and Course Files](#activity-and-course-files).
 - `GARMIN_TZ`: Your IANA time zone (e.g. `America/Los_Angeles`). `add_body_composition` and `set_blood_pressure` interpret timestamps without an offset in this zone; otherwise they use UTC, independent of the server's zone. A date-only body composition entry uses noon in this zone or UTC. An explicit offset (e.g. `2026-11-02T18:36:00-05:00`) takes precedence. Set `GARMIN_TZ` or provide an offset to preserve your local wall time and calendar day; noon UTC can be a different day in some time zones. With no timestamp, blood pressure uses the current time in `GARMIN_TZ` or UTC. `get_device_last_used` reports an offset and uses this zone if set, otherwise the server's zone.
-- `GARMIN_FIT_CONFIG`: Path to the persisted download-directory config file (default: `~/.garminconnect_fit_config.json`).
 
 File-based secrets are useful in certain environments, such as inside a Docker container. Note that you cannot set both `GARMIN_EMAIL` and `GARMIN_EMAIL_FILE`, similarly you cannot set both `GARMIN_PASSWORD` and `GARMIN_PASSWORD_FILE`.
 
@@ -972,80 +979,63 @@ Restart opencode after saving the file. The first `uvx` invocation downloads and
 
 ### With Docker
 
-Docker provides an isolated and consistent environment for running the MCP server.
+The Compose setup serves MCP over HTTP from a locked-down container:
+
+- a fixed non-root user (uid 10001), a read-only root filesystem, all
+  capabilities dropped and `no-new-privileges`;
+- one writable volume, `/data`, for Garmin tokens, the sign-in database and
+  users' files, plus an in-memory `/tmp`;
+- `./config` mounted read-only, for `invites.txt` in multi-user mode;
+- the port published on `127.0.0.1` only.
 
 #### Quick Start with Docker Compose (Recommended)
 
-1. Create a `.env` file with your credentials:
+1. Create a `.env` file next to `docker-compose.yml`. Every `GARMIN_*` setting
+   of the server goes here. Compose expands `$`, so put a value containing it in
+   single quotes (`docker run --env-file` below takes quotes literally).
 
 ```bash
-echo "GARMIN_EMAIL=your_email@example.com" > .env
-echo "GARMIN_PASSWORD=your_password" >> .env
+(umask 077; cat > .env <<'END'
+GARMIN_EMAIL=your_email@example.com
+GARMIN_PASSWORD=your_password
+END
+echo "GARMIN_MCP_HTTP_TOKEN=$(openssl rand -hex 32)" >> .env)
 ```
 
-2. Start the container:
+2. Start the container and connect your client to `http://127.0.0.1:8000/mcp`
+   with the header `Authorization: Bearer <token>`:
 
 ```bash
 docker compose up -d
-```
-
-3. View logs to monitor the server:
-
-```bash
 docker compose logs -f garmin-mcp
 ```
 
-#### Using Docker Directly
+These settings only change how Compose publishes the server:
+
+- `GARMIN_MCP_PUBLISHED_PORT`: host port (default `8000`).
+- `GARMIN_MCP_PUBLISH_ADDRESS`: host address (default `127.0.0.1`). A reverse
+  proxy that itself runs in a container cannot reach `127.0.0.1`; use the
+  Docker bridge address (often `172.17.0.1`). Never use `0.0.0.0`.
+- `GARMIN_MCP_CONFIG_DIR`: host folder mounted at `/config` (default `./config`).
+
+The paths, transport, host and port inside the container are fixed by the
+Compose file and override `.env`.
+
+#### Using Docker Directly (stdio)
 
 ```bash
-# Build the image
 docker build -t garmin-mcp .
 
-# Run the container
-docker run -it \
-  -e GARMIN_EMAIL="your_email@example.com" \
-  -e GARMIN_PASSWORD="your_password" \
-  -v garmin-tokens:/root/.garminconnect \
+docker run -i --rm \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  --env-file .env \
+  -v garmin-data:/data \
   garmin-mcp
 ```
 
-#### Using File-Based Secrets (More Secure)
-
-For enhanced security, especially in production environments, use file-based secrets instead of environment variables:
-
-1. Create a secrets directory and add your credentials:
-
-```bash
-mkdir -p secrets
-echo "your_email@example.com" > secrets/garmin_email.txt
-echo "your_password" > secrets/garmin_password.txt
-chmod 600 secrets/*.txt
-```
-
-2. Edit [docker-compose.yml](docker-compose.yml) and uncomment the secrets section:
-
-```yaml
-services:
-  garmin-mcp:
-    environment:
-      - GARMIN_EMAIL_FILE=/run/secrets/garmin_email
-      - GARMIN_PASSWORD_FILE=/run/secrets/garmin_password
-    secrets:
-      - garmin_email
-      - garmin_password
-
-secrets:
-  garmin_email:
-    file: ./secrets/garmin_email.txt
-  garmin_password:
-    file: ./secrets/garmin_password.txt
-```
-
-3. Start the container:
-
-```bash
-docker compose up -d
-```
+For file-based secrets, mount the files read-only and set `GARMIN_EMAIL_FILE`
+and `GARMIN_PASSWORD_FILE` to their paths inside the container. They have to be
+readable by uid 10001.
 
 #### Handling MFA with Docker
 
@@ -1064,7 +1054,7 @@ Garmin Connect MFA required. Please check your email/phone for the code.
 Enter MFA code: 123456
 ```
 
-3. The OAuth tokens will be saved to the Docker volume (`garmin-tokens`), so you won't need to re-authenticate on subsequent runs.
+3. The OAuth tokens will be saved in the data volume (`/data`), so you won't need to re-authenticate on subsequent runs.
 
 4. After MFA setup, you can run the container normally:
 
@@ -1074,17 +1064,15 @@ docker compose up -d
 
 #### Docker Volume Management
 
-The OAuth tokens are stored in a persistent Docker volume to avoid re-authentication:
+Everything the server keeps (tokens, sign-ins, users' files) is in one volume,
+`<project>_garmin-data`, where the project is normally the folder's name:
 
 ```bash
 # List volumes
 docker volume ls
 
-# Inspect the tokens volume
-docker volume inspect garmin_mcp_garmin-tokens
-
-# Remove the volume (will require re-authentication)
-docker volume rm garmin_mcp_garmin-tokens
+# Remove it (you will have to authenticate again)
+docker compose down --volumes
 ```
 
 #### Using with Claude Desktop via Docker

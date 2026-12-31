@@ -10,8 +10,7 @@ from mcp.types import ToolAnnotations
 
 
 # Tools that add a record, create a resource, or otherwise perform a
-# non-destructive operation. ``set_fit_download_dir`` changes local server
-# configuration, so it is a write even though it does not contact Garmin.
+# non-destructive operation.
 ADDITIVE_TOOLS = frozenset(
     {
         "add_body_composition",
@@ -35,7 +34,6 @@ ADDITIVE_TOOLS = frozenset(
         "schedule_workout",
         "schedule_workouts",
         "set_blood_pressure",
-        "set_fit_download_dir",
         "upload_course",
         "upload_workout",
         "upload_workouts",
@@ -89,7 +87,7 @@ IDEMPOTENT_TOOLS = frozenset(
 
 # These tools operate entirely locally; all others cross Garmin's API boundary
 # (including tools that also write a local download file).
-LOCAL_ONLY_TOOLS = frozenset({"set_fit_download_dir", "preview_cycling_workout"})
+LOCAL_ONLY_TOOLS = frozenset({"preview_cycling_workout"})
 
 
 # The explicit read-only set is kept as a complement rather than inferred at

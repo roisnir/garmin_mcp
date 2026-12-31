@@ -5,14 +5,20 @@ Covers get_courses, get_course_details, download_course_gpx, upload_course, and 
 using FastMCP integration with a mocked Garmin client. No real Garmin account or network access is used.
 """
 import json
-import os
 import xml.etree.ElementTree as ET
 
 import pytest
 from mcp.server.fastmcp import FastMCP
 
 from garmin_mcp import courses
-from garmin_mcp.courses import _build_course_payload, _haversine, _resolve_gpx_output_path
+from garmin_mcp.courses import _build_course_payload, _haversine
+
+
+@pytest.fixture
+def downloads(monkeypatch, tmp_path):
+    """The folder the course tools use in single-user mode."""
+    monkeypatch.setenv("GARMIN_MCP_DATA_DIR", str(tmp_path / "data"))
+    return tmp_path / "data" / "files" / "local"
 
 
 @pytest.fixture
@@ -202,7 +208,7 @@ async def test_get_course_details_error_is_caught(app_with_courses, mock_garmin_
 
 @pytest.mark.asyncio
 async def test_download_course_gpx_expands_small_numbers_to_decimal(
-    app_with_courses, mock_garmin_client, tmp_path
+    app_with_courses, mock_garmin_client, downloads
 ):
     """GPX 1.1 lat/lon/elevation are xsd:decimal, which excludes exponents."""
     mock_garmin_client.client.connectapi.return_value = {
@@ -210,9 +216,9 @@ async def test_download_course_gpx_expands_small_numbers_to_decimal(
         "geoPoints": [{"latitude": 0.00005, "longitude": -0.00005, "elevation": 0.000001}],
         "coursePoints": [{"lat": -0.00000001, "lon": 0.00000001}],
     }
-    path = tmp_path / "small_numbers.gpx"
+    path = downloads / "course-888.gpx"
     result = await app_with_courses.call_tool(
-        "download_course_gpx", {"course_id": 888, "output_path": str(path)}
+        "download_course_gpx", {"course_id": 888}
     )
     assert json.loads(_result_text(result))["status"] == "success"
     ns = {"gpx": "http://www.topografix.com/GPX/1/1"}
@@ -225,7 +231,7 @@ async def test_download_course_gpx_expands_small_numbers_to_decimal(
 
 
 @pytest.mark.asyncio
-async def test_download_course_gpx_success(app_with_courses, mock_garmin_client, tmp_path):
+async def test_download_course_gpx_success(app_with_courses, mock_garmin_client, downloads):
     """download_course_gpx formats a valid GPX 1.1 file and writes to disk."""
     mock_garmin_client.client.connectapi.return_value = {
         "courseId": 888,
@@ -239,9 +245,9 @@ async def test_download_course_gpx_success(app_with_courses, mock_garmin_client,
         ],
     }
 
-    out_file = str(tmp_path / "mountain_pass.gpx")
+    out_file = downloads / "course-888.gpx"
     result = await app_with_courses.call_tool(
-        "download_course_gpx", {"course_id": 888, "output_path": out_file}
+        "download_course_gpx", {"course_id": 888}
     )
 
     data = json.loads(_result_text(result))
@@ -249,7 +255,9 @@ async def test_download_course_gpx_success(app_with_courses, mock_garmin_client,
     assert data["course_id"] == 888
     assert data["waypoints_count"] == 1
     assert data["track_points_count"] == 2
-    assert os.path.isfile(out_file)
+    assert data["file_name"] == "course-888.gpx"
+    assert str(downloads) not in _result_text(result)
+    assert out_file.is_file()
 
     with open(out_file, "r", encoding="utf-8") as f:
         content = f.read()
@@ -263,7 +271,7 @@ async def test_download_course_gpx_success(app_with_courses, mock_garmin_client,
 
 @pytest.mark.asyncio
 async def test_download_course_gpx_escapes_xml_special_characters(
-    app_with_courses, mock_garmin_client, tmp_path
+    app_with_courses, mock_garmin_client, downloads
 ):
     """Names containing &, < or > still produce well-formed GPX."""
     mock_garmin_client.client.connectapi.return_value = {
@@ -277,10 +285,10 @@ async def test_download_course_gpx_escapes_xml_special_characters(
             {"name": "Café & Water", "pointType": "WATER", "lat": 46.2, "lon": 8.2}
         ],
     }
-    out_file = tmp_path / "rock_and_roll.gpx"
+    out_file = downloads / "course-891.gpx"
 
     result = await app_with_courses.call_tool(
-        "download_course_gpx", {"course_id": 891, "output_path": str(out_file)}
+        "download_course_gpx", {"course_id": 891}
     )
 
     data = json.loads(_result_text(result))
@@ -298,7 +306,7 @@ async def test_download_course_gpx_escapes_xml_special_characters(
 
 @pytest.mark.asyncio
 async def test_download_course_gpx_null_course_name_uses_default(
-    app_with_courses, mock_garmin_client, tmp_path
+    app_with_courses, mock_garmin_client, downloads
 ):
     """A null courseName falls back to a default instead of writing 'None'."""
     mock_garmin_client.client.connectapi.return_value = {
@@ -307,10 +315,10 @@ async def test_download_course_gpx_null_course_name_uses_default(
         "geoPoints": [{"latitude": 46.1, "longitude": 8.1, "elevation": None}],
         "coursePoints": [{"name": None, "pointType": None, "lat": 46.1, "lon": 8.1}],
     }
-    out_file = tmp_path / "unnamed.gpx"
+    out_file = downloads / "course-892.gpx"
 
     result = await app_with_courses.call_tool(
-        "download_course_gpx", {"course_id": 892, "output_path": str(out_file)}
+        "download_course_gpx", {"course_id": 892}
     )
 
     data = json.loads(_result_text(result))
@@ -327,7 +335,7 @@ async def test_download_course_gpx_null_course_name_uses_default(
 
 @pytest.mark.asyncio
 async def test_download_course_gpx_preserves_track_when_course_points_are_null(
-    app_with_courses, mock_garmin_client, tmp_path
+    app_with_courses, mock_garmin_client, downloads
 ):
     """Null waypoints do not prevent exporting the valid track."""
     mock_garmin_client.client.connectapi.return_value = {
@@ -339,10 +347,10 @@ async def test_download_course_gpx_preserves_track_when_course_points_are_null(
         ],
         "coursePoints": None,
     }
-    out_file = str(tmp_path / "track_only.gpx")
+    out_file = downloads / "course-889.gpx"
 
     result = await app_with_courses.call_tool(
-        "download_course_gpx", {"course_id": 889, "output_path": out_file}
+        "download_course_gpx", {"course_id": 889}
     )
 
     data = json.loads(_result_text(result))
@@ -356,7 +364,7 @@ async def test_download_course_gpx_preserves_track_when_course_points_are_null(
 
 @pytest.mark.asyncio
 async def test_download_course_gpx_reports_null_geo_points_without_writing(
-    app_with_courses, mock_garmin_client, tmp_path
+    app_with_courses, mock_garmin_client, downloads
 ):
     """Null geo points are reported as missing route data, not iterated."""
     mock_garmin_client.client.connectapi.return_value = {
@@ -365,10 +373,10 @@ async def test_download_course_gpx_reports_null_geo_points_without_writing(
         "geoPoints": None,
         "coursePoints": None,
     }
-    out_file = tmp_path / "metadata_only.gpx"
+    out_file = downloads / "course-890.gpx"
 
     result = await app_with_courses.call_tool(
-        "download_course_gpx", {"course_id": 890, "output_path": str(out_file)}
+        "download_course_gpx", {"course_id": 890}
     )
 
     assert "Error: course 890 not found or missing geoPoints" in _result_text(result)
@@ -385,6 +393,20 @@ async def test_download_course_gpx_missing_course(app_with_courses, mock_garmin_
     assert "Error: course 404 not found" in _result_text(result)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("course_id", [0, -5])
+async def test_download_course_gpx_refuses_non_positive_ids(
+    app_with_courses, mock_garmin_client, downloads, course_id
+):
+    result = await app_with_courses.call_tool(
+        "download_course_gpx", {"course_id": course_id}
+    )
+
+    assert "positive whole numbers" in _result_text(result)
+    mock_garmin_client.client.connectapi.assert_not_called()
+    assert not downloads.exists()
+
+
 _TRACK_ONLY_COURSE = {
     "courseId": 893,
     "courseName": "Track Only",
@@ -393,100 +415,115 @@ _TRACK_ONLY_COURSE = {
 }
 
 
-@pytest.mark.asyncio
-async def test_download_course_gpx_rejects_non_gpx_output_file(
-    app_with_courses, mock_garmin_client, tmp_path
-):
-    """A non-.gpx file path is rejected and the existing file is left untouched."""
-    mock_garmin_client.client.connectapi.return_value = dict(_TRACK_ONLY_COURSE)
-    target = tmp_path / "x" / ".zshrc"
-    target.parent.mkdir()
-    target.write_text("export PATH=/usr/bin\n")
-
-    result = await app_with_courses.call_tool(
-        "download_course_gpx", {"course_id": 893, "output_path": str(target)}
-    )
-
-    assert "output_path must be a directory or a .gpx file" in _result_text(result)
-    assert target.read_text() == "export PATH=/usr/bin\n"
-    mock_garmin_client.client.connectapi.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_download_course_gpx_accepts_gpx_output_file(
-    app_with_courses, mock_garmin_client, tmp_path
-):
-    """A file path ending in .gpx (any case) is written as given."""
-    mock_garmin_client.client.connectapi.return_value = dict(_TRACK_ONLY_COURSE)
-    target = tmp_path / "Route.GPX"
-
-    result = await app_with_courses.call_tool(
-        "download_course_gpx", {"course_id": 893, "output_path": str(target)}
-    )
-
-    data = json.loads(_result_text(result))
-    assert data["gpx_path"] == str(target)
-    assert ET.parse(target).getroot().tag == "{http://www.topografix.com/GPX/1/1}gpx"
-
-
-@pytest.mark.asyncio
-async def test_download_course_gpx_defaults_to_configured_download_dir(
-    app_with_courses, mock_garmin_client, tmp_path, monkeypatch
-):
-    """Without output_path, the set_fit_download_dir directory is used."""
-    mock_garmin_client.client.connectapi.return_value = dict(_TRACK_ONLY_COURSE)
-    download_dir = tmp_path / "downloads"
-    config_path = tmp_path / "fit_config.json"
-    config_path.write_text(json.dumps({"download_dir": str(download_dir)}))
-    monkeypatch.setenv("GARMIN_FIT_CONFIG", str(config_path))
-    monkeypatch.delenv("GARMIN_FIT_DOWNLOAD_DIR", raising=False)
-    cwd = tmp_path / "cwd"
-    cwd.mkdir()
-    monkeypatch.chdir(cwd)
-
-    result = await app_with_courses.call_tool("download_course_gpx", {"course_id": 893})
-
-    data = json.loads(_result_text(result))
-    assert data["gpx_path"] == str(download_dir / "893.gpx")
-    assert (download_dir / "893.gpx").is_file()
-    assert not (cwd / "courses").exists()
-
-
 # --- upload_course --------------------------------------------------------
 
+_GPX = "<gpx><trk><trkseg></trkseg></trk></gpx>"
+_PARSED = {
+    "courseName": None,
+    "geoPoints": [
+        {"latitude": 40.0, "longitude": -105.0, "elevation": 1600.0},
+        {"latitude": 40.01, "longitude": -105.01, "elevation": 1610.0},
+    ],
+}
+
+
+def _uploaded_file(mock_garmin_client):
+    """(name, contents) of the GPX sent to Garmin's import endpoint."""
+    name, stream, _ = mock_garmin_client.client.post.call_args_list[0].kwargs["files"]["file"]
+    return name, stream.getvalue()
+
+
 @pytest.mark.asyncio
-async def test_upload_course_rejects_non_gpx(app_with_courses, mock_garmin_client):
-    """Only .gpx files are accepted; nothing is uploaded otherwise."""
-    result = await app_with_courses.call_tool(
-        "upload_course", {"gpx_path": "/tmp/route.tcx"}
+async def test_upload_course_from_content(app_with_courses, mock_garmin_client, downloads):
+    mock_garmin_client.client.post.side_effect = [dict(_PARSED), {"courseId": 1}]
+
+    result = await app_with_courses.call_tool("upload_course", {"gpx_content": _GPX})
+
+    assert json.loads(_result_text(result))["status"] == "success"
+    assert _uploaded_file(mock_garmin_client) == ("course.gpx", _GPX.encode())
+    created = mock_garmin_client.client.post.call_args_list[1].kwargs["json"]
+    assert created["courseName"] == "Imported course"
+
+
+@pytest.mark.asyncio
+async def test_upload_course_from_an_earlier_download(
+    app_with_courses, mock_garmin_client, downloads
+):
+    mock_garmin_client.client.connectapi.return_value = dict(_TRACK_ONLY_COURSE)
+    downloaded = await app_with_courses.call_tool("download_course_gpx", {"course_id": 893})
+    file_name = json.loads(_result_text(downloaded))["file_name"]
+    mock_garmin_client.client.post.side_effect = [dict(_PARSED), {"courseId": 1}]
+
+    result = await app_with_courses.call_tool("upload_course", {"saved_file": file_name})
+
+    assert json.loads(_result_text(result))["status"] == "success"
+    assert _uploaded_file(mock_garmin_client) == (
+        "course-893.gpx", (downloads / "course-893.gpx").read_bytes()
     )
 
-    assert "only .gpx files are allowed" in _result_text(result)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved_file",
+    [
+        "/etc/passwd",
+        "{outside}",
+        "../secret.gpx",
+        "../../secret.gpx",
+        "secret.gpx",
+        "activity-1.fit",
+        "course-404.gpx",
+    ],
+)
+async def test_upload_course_reads_only_the_users_own_downloads(
+    app_with_courses, mock_garmin_client, downloads, tmp_path, saved_file
+):
+    outside = tmp_path / "secret.gpx"
+    outside.write_text(_GPX)
+
+    result = await app_with_courses.call_tool(
+        "upload_course", {"saved_file": saved_file.format(outside=outside)}
+    )
+
+    assert _result_text(result).startswith("Error uploading course:")
+    assert str(downloads) not in _result_text(result)
     mock_garmin_client.client.post.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_upload_course_missing_file(app_with_courses, mock_garmin_client):
-    """A missing file path returns an error message before hitting Garmin."""
-    result = await app_with_courses.call_tool(
-        "upload_course", {"gpx_path": "/tmp/nonexistent-route-12345.gpx"}
-    )
+@pytest.mark.parametrize(
+    "arguments", [{}, {"gpx_content": _GPX, "saved_file": "course-1.gpx"}]
+)
+async def test_upload_course_takes_exactly_one_input(
+    app_with_courses, mock_garmin_client, downloads, arguments
+):
+    result = await app_with_courses.call_tool("upload_course", arguments)
 
-    assert "GPX file not found" in _result_text(result)
+    assert "exactly one of gpx_content or saved_file" in _result_text(result)
+    mock_garmin_client.client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content", ["x" * (5 * 1024 * 1024 + 1), "é" * (3 * 1024 * 1024)]
+)
+async def test_upload_course_limits_content_to_5_mb(
+    app_with_courses, mock_garmin_client, content
+):
+    result = await app_with_courses.call_tool("upload_course", {"gpx_content": content})
+
+    assert "larger than 5 MB" in _result_text(result)
     mock_garmin_client.client.post.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_upload_course_rejects_unknown_activity_type(
-    app_with_courses, mock_garmin_client, tmp_path
+    app_with_courses, mock_garmin_client
 ):
     """Unknown activity_type strings are rejected with supported list."""
-    gpx_file = tmp_path / "valid.gpx"
-    gpx_file.write_text("<gpx></gpx>")
-
     result = await app_with_courses.call_tool(
         "upload_course",
-        {"gpx_path": str(gpx_file), "activity_type": "paragliding"},
+        {"gpx_content": _GPX, "activity_type": "paragliding"},
     )
 
     assert "unknown activity_type 'paragliding'" in _result_text(result)
@@ -494,11 +531,8 @@ async def test_upload_course_rejects_unknown_activity_type(
 
 
 @pytest.mark.asyncio
-async def test_upload_course_success(app_with_courses, mock_garmin_client, tmp_path):
+async def test_upload_course_success(app_with_courses, mock_garmin_client):
     """Valid GPX file triggers step 1 import and step 2 save, returning metadata."""
-    gpx_file = tmp_path / "test.gpx"
-    gpx_file.write_text("<gpx><trk><trkseg></trkseg></trk></gpx>")
-
     mock_garmin_client.client.post.side_effect = [
         # Step 1: /course-service/course/import response skeleton
         {
@@ -522,7 +556,7 @@ async def test_upload_course_success(app_with_courses, mock_garmin_client, tmp_p
     result = await app_with_courses.call_tool(
         "upload_course",
         {
-            "gpx_path": str(gpx_file),
+            "gpx_content": _GPX,
             "course_name": "River Loop",
             "activity_type": "running",
         },
@@ -557,12 +591,9 @@ async def test_upload_course_success(app_with_courses, mock_garmin_client, tmp_p
     ],
 )
 async def test_upload_course_posts_garmin_activity_type_id(
-    app_with_courses, mock_garmin_client, tmp_path, activity_type, type_id
+    app_with_courses, mock_garmin_client, activity_type, type_id
 ):
     """Each supported activity_type maps to Garmin's real activity typeId."""
-    gpx_file = tmp_path / "route.gpx"
-    gpx_file.write_text("<gpx><trk><trkseg></trkseg></trk></gpx>")
-
     mock_garmin_client.client.post.side_effect = [
         {
             "courseName": "Route",
@@ -576,7 +607,7 @@ async def test_upload_course_posts_garmin_activity_type_id(
 
     result = await app_with_courses.call_tool(
         "upload_course",
-        {"gpx_path": str(gpx_file), "activity_type": activity_type},
+        {"gpx_content": _GPX, "activity_type": activity_type},
     )
 
     assert json.loads(_result_text(result))["status"] == "success"
@@ -666,16 +697,3 @@ def test_build_course_payload_rejects_too_few_points():
     """A GPX skeleton without geoPoints raises ValueError."""
     with pytest.raises(ValueError, match="no geoPoints"):
         _build_course_payload({}, "X", 1, None)
-
-
-def test_resolve_gpx_output_path():
-    """Output path resolution precedence and directory handling."""
-    # 1. Custom file path
-    assert _resolve_gpx_output_path(123, "/tmp/custom.gpx") == "/tmp/custom.gpx"
-
-    # 2. Custom directory path
-    assert _resolve_gpx_output_path(123, "/tmp/dir/") == "/tmp/dir/123.gpx"
-
-    # 3. Default path
-    resolved_default = _resolve_gpx_output_path(123)
-    assert resolved_default.endswith("courses/123.gpx") or "123.gpx" in resolved_default

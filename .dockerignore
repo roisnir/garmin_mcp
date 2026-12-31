@@ -1,7 +1,5 @@
 # Docker build context exclusions. Kept separate from .gitignore: git and
-# Docker have different concerns (e.g. the Dockerfile copies tests/ and
-# pytest.ini into the image for in-container testing, which a shared
-# .gitignore-based ignore file can't express safely).
+# Docker have different concerns.
 
 .git/
 .github/
@@ -23,7 +21,10 @@ build/
 
 # Local credentials and secrets — never send these to the build context
 .env
+*.env
 secrets/
+config/
+data/
 .garminconnect/
 .garminconnect_base64
 
@@ -32,6 +33,8 @@ secrets/
 *.log
 
 # Project-local, not needed to build or run the image
+tests/
+pytest.ini
 docs/
 playground/
 scratch/

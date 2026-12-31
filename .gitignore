@@ -11,7 +11,9 @@ build/
 
 # Virtual environments
 .env
+*.env
 secrets/
+config/
 .venv/
 .uv-cache/
 *.log

@@ -29,6 +29,11 @@ class NotSignedInError(RuntimeError):
     """There is no Garmin account to serve this request with. Never fall back."""
 
 
+def is_user_id(user_id: str) -> bool:
+    """Whether ``user_id`` is safe to use as a folder name."""
+    return _USER_ID.fullmatch(user_id) is not None
+
+
 def signed_in_user() -> str:
     """The user named by the current request's access token."""
     access_token = get_access_token()
@@ -56,7 +61,7 @@ class UserClients:
             return self._locks.setdefault(user_id, threading.Lock())
 
     def token_dir(self, user_id: str) -> str:
-        if not _USER_ID.fullmatch(user_id):
+        if not is_user_id(user_id):
             raise NotSignedInError("Invalid user id.")
         return os.path.join(self._root, user_id)
 

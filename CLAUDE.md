@@ -2,7 +2,7 @@
 
 ## Overview
 
-This is a Model Context Protocol (MCP) server that connects to Garmin Connect and exposes fitness and health data to Claude and other MCP-compatible clients. The server provides 164 tools organized into 16 functional modules. `scripts/generate_dxt_tools.py` registers the modules with a mocked client to produce the tool list in `dxt/manifest.json`.
+This is a Model Context Protocol (MCP) server that connects to Garmin Connect and exposes fitness and health data to Claude and other MCP-compatible clients. The server provides 163 tools organized into 16 functional modules. `scripts/generate_dxt_tools.py` registers the modules with a mocked client to produce the tool list in `dxt/manifest.json`.
 
 ## Critical: Garmin API Integration
 
@@ -67,6 +67,7 @@ src/garmin_mcp/
 ├── token_utils.py              # OAuth token management utilities
 ├── training.py                 # Training and performance metrics
 ├── user_clients.py             # Per-user Garmin clients and tokens (multi-user)
+├── user_files.py               # Per-user files; the only place file paths are built
 ├── user_profile.py             # User account information
 ├── weight_management.py        # Weight and body composition
 ├── womens_health.py            # Women's health tracking
@@ -190,6 +191,13 @@ This saves OAuth tokens to `~/.garminconnect` so the MCP server can start withou
 
 4. **Add tests**: Create integration tests in `tests/integration/test_[module]_tools.py`
 
+### No paths from the client
+
+No tool may take a path or directory. Keep a user's files with `user_files.save`
+and read them back with `user_files.read_gpx`, which only accepts names the
+server made. `tests/unit/test_tool_input_schemas.py` fails on a path-like
+parameter.
+
 ### Error Handling
 
 All tools should:
@@ -235,6 +243,10 @@ async def test_tool_exception(app_with_module, mock_garmin_client):
     result = await call_tool(app_with_module, "tool_name", {"param": "value"})
     assert "Error" in result
 ```
+
+`scripts/check_container.sh` (needs Docker; also a CI job) builds the image,
+starts it with the Compose settings and checks that only `/data` and `/tmp` are
+writable.
 
 ## Running the Server
 

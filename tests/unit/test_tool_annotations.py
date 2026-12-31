@@ -45,6 +45,6 @@ def test_annotations_use_conservative_open_world_defaults():
         "openWorldHint": True,
     }
     assert (
-        tool_annotations.annotations_for("set_fit_download_dir").openWorldHint
+        tool_annotations.annotations_for("preview_cycling_workout").openWorldHint
         is False
     )

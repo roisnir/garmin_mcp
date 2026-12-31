@@ -6,6 +6,19 @@ from unittest.mock import Mock
 from datetime import datetime, timedelta
 from mcp.server.fastmcp import FastMCP
 
+from garmin_mcp import user_files
+
+
+@pytest.fixture(autouse=True)
+def isolated_user_files(monkeypatch, tmp_path_factory):
+    """No test writes to the real data folder or inherits another's mode."""
+    monkeypatch.setenv(
+        "GARMIN_MCP_DATA_DIR", str(tmp_path_factory.mktemp("garmin-data"))
+    )
+    user_files.configure(multi_user=False)
+    yield
+    user_files.configure(multi_user=False)
+
 
 @pytest.fixture
 def mock_garmin_client():

@@ -45,7 +45,7 @@ def test_main_registers_tools_and_starts_stdio(monkeypatch):
     assert tools["create_run_workout"].annotations.destructiveHint is False
     assert tools["delete_workout"].annotations.destructiveHint is True
     assert tools["schedule_workout"].annotations.idempotentHint is True
-    assert tools["set_fit_download_dir"].annotations.openWorldHint is False
+    assert tools["preview_cycling_workout"].annotations.openWorldHint is False
 
 
 def test_main_rejects_malformed_allowlist_before_garmin_initialization(
