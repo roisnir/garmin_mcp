@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+import requests
 from mcp.server.auth.provider import AuthorizationParams
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.auth import OAuthClientInformationFull
@@ -22,6 +23,9 @@ from garmin_mcp import oauth_provider, user_clients
 from garmin_mcp.user_clients import UserClients
 from tests.unit.test_user_clients import FakeGarmin, signed_in_garmin
 
+# Multi-user mode only listens to provider addresses (#28); this is Anthropic's.
+CLAUDE = ("160.79.104.1", 50000)
+
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
@@ -30,7 +34,8 @@ def env(monkeypatch, tmp_path):
     for name in (
         "GARMIN_MCP_HOST", "GARMIN_MCP_PORT", "GARMIN_MCP_PATH", "GARMIN_MCP_HTTP_TOKEN",
         "GARMIN_TOOL_PROFILE", "GARMIN_ENABLED_TOOLS", "GARMIN_DISABLED_TOOLS",
-        "GARMIN_MCP_ALLOWED_REDIRECT_URIS",
+        "GARMIN_MCP_ALLOWED_REDIRECT_URIS", "GARMIN_MCP_ANTHROPIC_RANGES",
+        "GARMIN_MCP_EXTRA_RANGES", "GARMIN_MCP_TRUSTED_PROXIES",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GARMIN_MCP_MULTI_USER", "true")
@@ -42,6 +47,8 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("GARMIN_MCP_OAUTH_DB", str(tmp_path / "oauth.db"))
     monkeypatch.setenv("GARMIN_MCP_INVITE_FILE", str(tmp_path / "invites.txt"))
     monkeypatch.setattr(user_clients, "Garmin", FakeGarmin)
+    # A served app fetches OpenAI's address list; tests are offline.
+    monkeypatch.setattr(requests, "get", Mock(side_effect=requests.ConnectionError))
     # The single global account must never be logged in to in this mode.
     monkeypatch.setattr(
         garmin_mcp, "init_api", Mock(side_effect=AssertionError("global login"))
@@ -103,7 +110,7 @@ def _sign_in(tmp_path, **accounts):
 def test_every_tool_call_without_a_user_is_refused(env, tmp_path):
     _sign_in(tmp_path, alice_id="Alice")
 
-    with TestClient(_build_app(env)) as client:
+    with TestClient(_build_app(env), client=CLAUDE) as client:
         account_tool = client.post(**_request("get_full_name"))
         # Would write a file, so it must not get as far as choosing a folder.
         file_tool = client.post(
@@ -133,7 +140,7 @@ async def test_each_user_has_their_own_files(env, tmp_path):
 
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+            transport=httpx.ASGITransport(app=app, client=CLAUDE), base_url="http://127.0.0.1:8000"
         ) as client:
             async def call(tool, token):
                 return _result_text(await client.post(**_request(*tool, token=token)))
@@ -168,7 +175,7 @@ async def test_each_request_is_served_from_its_own_users_account(env, tmp_path):
 
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+            transport=httpx.ASGITransport(app=app, client=CLAUDE), base_url="http://127.0.0.1:8000"
         ) as client:
 
             async def call(token):
@@ -189,7 +196,7 @@ async def test_each_request_is_served_from_its_own_users_account(env, tmp_path):
 
 
 def test_readyz_does_not_wait_for_a_global_login(env):
-    with TestClient(_build_app(env)) as client:
+    with TestClient(_build_app(env), client=CLAUDE) as client:
         ready = client.get("/readyz")
 
     assert ready.status_code == 200

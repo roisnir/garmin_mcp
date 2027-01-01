@@ -33,6 +33,13 @@ def configure(multi_user: bool) -> None:
     _multi_user = multi_user
 
 
+def data_root() -> str:
+    """The folder the server keeps its data in (GARMIN_MCP_DATA_DIR)."""
+    return token_utils.resolve_token_path(
+        os.getenv("GARMIN_MCP_DATA_DIR", "").strip() or _DEFAULT_ROOT
+    )
+
+
 def require_id(value) -> int:
     """``value`` as a Garmin id: a positive whole number. Raises FileError."""
     if isinstance(value, (int, str)) and not isinstance(value, bool):
@@ -46,8 +53,7 @@ def _user_folder() -> str:
     user = signed_in_user() if _multi_user else _LOCAL_USER
     if not is_user_id(user):
         raise NotSignedInError("Invalid user id.")
-    root = os.getenv("GARMIN_MCP_DATA_DIR", "").strip() or _DEFAULT_ROOT
-    folder = os.path.realpath(token_utils.resolve_token_path(root))
+    folder = os.path.realpath(data_root())
     try:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         for part in ("files", user):

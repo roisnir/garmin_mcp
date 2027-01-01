@@ -58,6 +58,7 @@ src/garmin_mcp/
 ├── gear_management.py          # Gear tracking
 ├── health_wellness.py          # Health metrics (steps, HR, sleep, etc.)
 ├── http_auth.py                # Bearer authentication for HTTP transports
+├── ip_limits.py                # Allowed caller addresses (multi-user)
 ├── local_time.py               # Local time zone handling for timestamps
 ├── nutrition.py                # Nutrition and food logging
 ├── oauth_provider.py           # OAuth sign-in, invite list, token storage (multi-user)
@@ -161,7 +162,7 @@ This saves OAuth tokens to `~/.garminconnect` so the MCP server can start withou
 
 ### Multi-user mode
 
-`GARMIN_MCP_MULTI_USER=true` (off by default; needs stateless `streamable-http`) swaps the single login for `user_clients.UserClients`, which resolves each call to the client of the request's access token `subject`. Tokens live in one folder per Garmin account ID under `GARMIN_MCP_USER_TOKENS_DIR` (default `~/.garmin-mcp/users`). There is no fallback account. `oauth_provider.GarminOAuthProvider` backs the MCP SDK's OAuth endpoints, accepts only approved redirect addresses, and checks the invite list on every request. It is **not usable until the sign-in page (roisnir/garmin_mcp#24) exists**: until then nobody can finish signing in. Keep per-user state out of module globals.
+`GARMIN_MCP_MULTI_USER=true` (off by default; needs stateless `streamable-http`) swaps the single login for `user_clients.UserClients`, which resolves each call to the client of the request's access token `subject`. Tokens live in one folder per Garmin account ID under `GARMIN_MCP_USER_TOKENS_DIR` (default `~/.garmin-mcp/users`). There is no fallback account. `oauth_provider.GarminOAuthProvider` backs the MCP SDK's OAuth endpoints, accepts only approved redirect addresses, and checks the invite list on every request. It also issues personal keys (`create_key`, `list_keys`, `cancel_key`). `ip_limits.IpGate` limits callers to provider addresses except for a personal key on the MCP path; it refuses every path not listed as open, so add a new browser-facing route (such as #30's `/connection`) to `_OPEN_PATHS`. It is **not usable until the sign-in page (roisnir/garmin_mcp#24) exists**: until then nobody can finish signing in. Keep per-user state out of module globals.
 
 ## Development Guidelines
 
