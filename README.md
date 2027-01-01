@@ -697,6 +697,7 @@ By default the server communicates over **stdio**, which is what Claude Desktop,
 - `GARMIN_MCP_INVITE_FILE`: the invite list in multi-user mode (default `~/.garmin-mcp/invites.txt`).
 - `GARMIN_MCP_OAUTH_DB`: where multi-user mode keeps registered clients and sign-ins (default `~/.garmin-mcp/oauth.db`).
 - `GARMIN_MCP_ALLOWED_REDIRECT_URIS`: redirect addresses of apps, besides Claude, that may sign in to multi-user mode (comma-separated, default none). See [Multi-user mode](#multi-user-mode-not-usable-yet).
+- `GARMIN_MCP_TRUSTED_PROXIES`, `GARMIN_MCP_EXTRA_RANGES`, `GARMIN_MCP_ANTHROPIC_RANGES`: who may connect in multi-user mode. See [Who can connect](#who-can-connect).
 
 ```bash
 GARMIN_MCP_TRANSPORT=streamable-http garmin-mcp
@@ -718,8 +719,8 @@ user who signed in. **Nobody can finish signing in yet** (the sign-in page is
   `GARMIN_MCP_STATELESS_HTTP=true` and `GARMIN_MCP_PUBLIC_URL`, and refuses
   `GARMIN_MCP_HTTP_TOKEN`; the server does not start otherwise.
 - The server is its own OAuth server: clients such as Claude find it, register
-  and ask the user to sign in without any setup. A request without a valid
-  token gets `401`. It serves `/authorize`, `/token`, `/register`, `/revoke`
+  and ask the user to sign in without any setup. A request from an
+  [allowed address](#who-can-connect) without a valid token gets `401`. It serves `/authorize`, `/token`, `/register`, `/revoke`
   and the `/.well-known/` discovery documents next to the MCP path, so a
   reverse proxy has to pass those through too.
 - Only approved apps can sign in. By default that is Claude's hosted apps, by
@@ -746,6 +747,78 @@ user who signed in. **Nobody can finish signing in yet** (the sign-in page is
 - There is no default account. `GARMINTOKENS`, `GARMIN_EMAIL` and
   `GARMIN_PASSWORD` are not used to serve requests, and `/readyz` does not wait
   for a Garmin login.
+
+##### Who can connect
+
+| Caller | Credential | Address limit |
+|---|---|---|
+| Claude, ChatGPT | sign-in token | Anthropic's and OpenAI's published ranges only |
+| Muse, Instinct and other assistants | personal key | none |
+| Your own server (for example a coaching service) | sign-in token, or a personal key | for a token, its address in `GARMIN_MCP_EXTRA_RANGES`; for a key, none |
+
+**Restricted** to allowed addresses: the MCP path (except with a personal key),
+`/token`, `/register`, `/revoke` and any other path not listed below. Anything
+else gets `403` before the token is looked at, and the server logs the address
+it saw.
+
+**Open to any address:** `/authorize`, `/signin` and `/.well-known/`, because
+people sign in from their own browser, and `/healthz` and `/readyz`.
+
+Allowed addresses are:
+
+- Anthropic's ranges, `160.79.104.0/21` and `153.61.208.0/20` from its
+  [IP address page](https://platform.claude.com/docs/en/api/ip-addresses). The
+  page is not machine-readable; if it changes, set
+  `GARMIN_MCP_ANTHROPIC_RANGES` (comma-separated, replaces the defaults).
+- OpenAI's ranges for ChatGPT connectors, fetched from
+  <https://openai.com/chatgpt-connectors.json> at start and then daily (hourly
+  after a failure). The last good list is kept in
+  `GARMIN_MCP_DATA_DIR/openai-ranges.json` (default `~/.garmin-mcp`). A failed,
+  empty or malformed download keeps it and logs a warning. With no good list,
+  OpenAI is refused.
+- `GARMIN_MCP_EXTRA_RANGES`: ranges you add (comma-separated, default none).
+
+Anthropic's and OpenAI's addresses are shared by all their customers, so this
+adds to sign-in and does not replace it.
+
+**Behind a reverse proxy**, set `GARMIN_MCP_TRUSTED_PROXIES` to the address the
+server sees the proxy connect from (comma-separated ranges, default none), and
+have the proxy append the caller's address to `X-Forwarded-For`, in nginx:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+- Only from a trusted proxy is the header read, and only its last entry, the
+  one the proxy added. From anyone else it is ignored.
+- A request from a trusted proxy without a usable header is refused, so a proxy
+  that is not set up cannot let everyone in. Do not add the proxy's own address
+  to the extra ranges. Your own server should call the public address, with its
+  public address in the extra ranges, or use a personal key.
+- The proxy's address has to be the only thing you trust: whoever can connect
+  from it can name any caller. With Docker Compose the server sees the Compose
+  network's gateway, which every process on the host also connects from
+  (`docker network inspect <project>_default`).
+
+An invalid range, or one covering every address, stops the server from starting.
+
+##### Personal keys
+
+Assistants without published addresses (Muse, Instinct) send a personal key
+instead of signing in: `Authorization: Bearer gmcp.…` on the MCP path.
+
+**There is no way to create one yet.** The "My connection" page where people
+create, list and cancel their keys is
+[#30](https://github.com/roisnir/garmin_mcp/issues/30).
+
+- A key reaches only the Garmin account of the person who created it, works from
+  any address and does not expire. **A stolen key works until it is cancelled**,
+  with the "Cancel" button on that page, which stops it at once.
+- Removing someone from the invite list blocks their keys on their next request.
+- Keys are stored hashed and shown only when created. Each person has at most 10.
+- Send it in the `Authorization` header only. A request with a key in its
+  address is refused, and the key is left out of this server's logs. A reverse
+  proxy may still have logged it, so cancel a key that was used that way.
 
 #### Protecting the HTTP endpoint
 

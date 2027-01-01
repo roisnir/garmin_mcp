@@ -13,6 +13,7 @@ import os
 import secrets
 import sqlite3
 import time
+from dataclasses import dataclass
 from collections.abc import Callable, Iterable
 from urllib.parse import parse_qs, urlsplit
 
@@ -58,6 +59,13 @@ _CLAUDE_REDIRECT_URIS = (
 
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
+# Marks a personal key (#28). The dot cannot occur in the tokens issued here.
+KEY_PREFIX = "gmcp."
+# The client_id of a key's requests; registered clients get random UUIDs.
+_KEY_CLIENT_ID = "personal-key"
+MAX_KEYS = 10
+MAX_KEY_NAME = 100
+
 _DEFAULT_DB = "~/.garmin-mcp/oauth.db"
 _DEFAULT_INVITES = "~/.garmin-mcp/invites.txt"
 
@@ -74,6 +82,10 @@ CREATE TABLE IF NOT EXISTS tokens (
     client_id TEXT NOT NULL, user_id TEXT NOT NULL, email TEXT NOT NULL,
     resource TEXT, scopes TEXT NOT NULL, expires_at INTEGER NOT NULL,
     used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS personal_keys (
+    key_hash TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL,
+    email TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL,
+    last_used_at INTEGER);
 """
 
 
@@ -87,6 +99,20 @@ class SignInExpiredError(RuntimeError):
 
 class RedirectNotApprovedError(RuntimeError):
     """The app's redirect address is no longer approved."""
+
+
+class TooManyKeysError(RuntimeError):
+    """This person already has ``MAX_KEYS`` personal keys."""
+
+
+@dataclass(frozen=True)
+class PersonalKey:
+    """What can be shown about a key after it was created. Times are Unix seconds."""
+
+    id: str
+    name: str
+    created_at: int
+    last_used_at: int | None
 
 
 class InviteList:
@@ -273,6 +299,67 @@ class GarminOAuthProvider:
             str(params.redirect_uri), code=code, state=params.state
         )
 
+    # --- Personal keys --------------------------------------------------------
+
+    # For assistants that connect from no published address. The caller (the
+    # "My connection" page, #30) passes the signed-in person's own account.
+
+    def create_key(self, user_id: str, email: str, name: str) -> str:
+        """A new key for ``user_id``. Only its hash is kept: show it now or never."""
+        if not self.invites.is_invited(email):
+            raise NotInvitedError("This email has not been invited.")
+        name = name.strip()
+        if not 0 < len(name) <= MAX_KEY_NAME:
+            raise ValueError(f"Give the key a name of 1 to {MAX_KEY_NAME} characters.")
+        key = KEY_PREFIX + secrets.token_urlsafe(32)
+        with self._db() as db:
+            # One statement, so two requests cannot both take the last place.
+            added = db.execute(
+                "INSERT INTO personal_keys SELECT ?, ?, ?, ?, ?, ?, NULL "
+                "WHERE (SELECT COUNT(*) FROM personal_keys WHERE user_id = ?) < ?",
+                (_hash(key), secrets.token_hex(8), user_id, email, name,
+                 int(time.time()), user_id, MAX_KEYS),
+            ).rowcount
+        if not added:
+            raise TooManyKeysError(
+                f"You already have {MAX_KEYS} keys. Cancel one to create another."
+            )
+        return key
+
+    def list_keys(self, user_id: str) -> list[PersonalKey]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT id, name, created_at, last_used_at FROM personal_keys "
+                "WHERE user_id = ? ORDER BY created_at, rowid",
+                (user_id,),
+            ).fetchall()
+        return [PersonalKey(**row) for row in rows]
+
+    def cancel_key(self, user_id: str, key_id: str) -> bool:
+        """Stop a key of ``user_id``'s at once. False if they have no such key."""
+        with self._db() as db:
+            return bool(
+                db.execute(
+                    "DELETE FROM personal_keys WHERE id = ? AND user_id = ?",
+                    (key_id, user_id),
+                ).rowcount
+            )
+
+    def _load_key(self, key: str) -> AccessToken | None:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM personal_keys WHERE key_hash = ?", (_hash(key),)
+            ).fetchone()
+            if not row or not self.invites.is_invited(row["email"]):
+                return None
+            db.execute(
+                "UPDATE personal_keys SET last_used_at = ? WHERE key_hash = ?",
+                (int(time.time()), row["key_hash"]),
+            )
+        return AccessToken(
+            token=key, client_id=_KEY_CLIENT_ID, scopes=[], subject=row["user_id"]
+        )
+
     # --- Codes and tokens -----------------------------------------------------
 
     def _code_row(self, code: str):
@@ -373,6 +460,10 @@ class GarminOAuthProvider:
         return row
 
     async def load_access_token(self, token: str) -> AccessToken | None:
+        """The signed-in user of a sign-in token or a personal key."""
+        # A key is looked up only as a key: it skipped the address check.
+        if token.startswith(KEY_PREFIX):
+            return self._load_key(token)
         row = self._token_row(token, "access")
         if not row:
             return None

@@ -40,6 +40,7 @@ from garmin_mcp import calendar_events
 from garmin_mcp import user_clients
 from garmin_mcp import user_files
 from garmin_mcp import oauth_provider
+from garmin_mcp import ip_limits
 from garmin_mcp.tool_annotations import annotations_for
 from garmin_mcp.tool_profiles import resolve_tool_profile
 from garmin_mcp.write_errors import _upstream
@@ -849,6 +850,7 @@ def main():
         multi_user = _resolve_multi_user(transport, stateless_http)
         is_cn = _resolve_is_cn() if multi_user else False
         provider = _resolve_oauth_provider(http_path) if multi_user else None
+        limits = ip_limits.from_env() if multi_user else None
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
@@ -911,6 +913,8 @@ def main():
     )
     if multi_user:
         oauth_provider.install_public_client_revocation(fastmcp)
+        # Installed last, so it is outermost.
+        ip_limits.install(fastmcp, limits)
     app = _ToolFilter(
         fastmcp,
         enabled_tools,

@@ -21,7 +21,12 @@ from starlette.testclient import TestClient
 import garmin_mcp
 from garmin_mcp import oauth_provider, user_clients
 from garmin_mcp.user_clients import UserClients
-from tests.unit.test_multi_user_server import _request, _result_text, env  # noqa: F401
+from tests.unit.test_multi_user_server import (
+    CLAUDE,
+    _request,
+    _result_text,
+    env,  # noqa: F401
+)
 from tests.unit.test_user_clients import signed_in_garmin
 
 BASE = "http://127.0.0.1:8000"
@@ -48,7 +53,7 @@ def server(env, tmp_path):  # noqa: F811
 
 @pytest.fixture
 def client(server):
-    with TestClient(server(), base_url=BASE) as client:
+    with TestClient(server(), base_url=BASE, client=CLAUDE) as client:
         yield client
 
 
@@ -353,7 +358,7 @@ def test_removing_an_address_stops_a_registered_client_at_authorize(
     server, env, extra_params  # noqa: F811
 ):
     env.setenv(SETTING, OTHER_APP)
-    with TestClient(server(), base_url=BASE) as client:
+    with TestClient(server(), base_url=BASE, client=CLAUDE) as client:
         client_id = _register_redirects(client, OTHER_APP).json()["client_id"]
     env.delenv(SETTING)
     params = {
@@ -361,7 +366,7 @@ def test_removing_an_address_stops_a_registered_client_at_authorize(
         "code_challenge": "c" * 43, "code_challenge_method": "S256", **extra_params,
     }
 
-    with TestClient(server(), base_url=BASE) as client:
+    with TestClient(server(), base_url=BASE, client=CLAUDE) as client:
         response = client.get(
             "/authorize",
             params={k: v for k, v in params.items() if v is not None},
@@ -377,7 +382,7 @@ def test_removing_an_address_stops_a_sign_in_already_started(
     server, env, tmp_path  # noqa: F811
 ):
     env.setenv(SETTING, OTHER_APP)
-    with TestClient(server(), base_url=BASE) as client:
+    with TestClient(server(), base_url=BASE, client=CLAUDE) as client:
         client_id = _register_redirects(client, OTHER_APP).json()["client_id"]
         response = client.get(
             "/authorize",
@@ -403,7 +408,7 @@ def test_removing_an_address_stops_a_sign_in_already_started(
 def test_an_address_the_owner_added_can_sign_in(server, env, uri):  # noqa: F811
     env.setenv(SETTING, f" https://one.example.com/cb, {uri},")
 
-    with TestClient(server(), base_url=BASE) as client:
+    with TestClient(server(), base_url=BASE, client=CLAUDE) as client:
         assert _register_redirects(client, uri, REDIRECT).status_code == 201
         client_id = _register_redirects(client, uri).json()["client_id"]
         response = client.get(
@@ -468,9 +473,9 @@ def test_invited_emails_ignore_case_spaces_and_comments(tmp_path):
 
 
 def test_sign_ins_survive_a_restart(server, tmp_path):
-    with TestClient(server(), base_url=BASE) as client:
+    with TestClient(server(), base_url=BASE, client=CLAUDE) as client:
         grant = _sign_in(client, tmp_path)
-    with TestClient(server(), base_url=BASE) as client:
+    with TestClient(server(), base_url=BASE, client=CLAUDE) as client:
         assert "alice_id" in _result_text(_call(client, grant["access_token"]))
         assert _refresh(client, grant).status_code == 200
 
