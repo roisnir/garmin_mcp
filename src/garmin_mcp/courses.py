@@ -10,13 +10,11 @@ from decimal import Decimal
 import io
 import json
 import math
-import os
-import pathlib
 import sys
 from typing import Any, Dict, Optional
 from xml.sax.saxutils import escape
 
-from garmin_mcp.activity_analysis import _resolve_download_dir
+from garmin_mcp import user_files
 
 # The garmin_client will be set by the main file
 garmin_client = None
@@ -71,6 +69,9 @@ _ACTIVITY_TYPE_IDS = {
     "road_biking": 10,
     "gravel_cycling": 143,
 }
+
+# Largest GPX a client may send in one call, in bytes.
+_MAX_GPX_CONTENT = 5 * 1024 * 1024
 
 
 def _build_course_payload(
@@ -144,28 +145,6 @@ def _build_course_payload(
         "endBearing": None,
         "geoPoints": geo_points,
     }
-
-
-def _resolve_gpx_output_path(course_id: int, output_path: Optional[str] = None) -> str:
-    """Resolve the destination file path for downloading a course GPX.
-
-    A directory output_path gets {course_id}.gpx; a file output_path must end
-    in .gpx so the tool cannot overwrite arbitrary files. Without output_path,
-    use the same directory as download_activity_file (GARMIN_FIT_DOWNLOAD_DIR,
-    then the one saved by set_fit_download_dir), falling back to ./courses.
-    """
-    if output_path:
-        p = os.path.abspath(os.path.expanduser(output_path))
-        if os.path.isdir(p) or output_path.endswith("/") or output_path.endswith("\\"):
-            return os.path.join(p, f"{course_id}.gpx")
-        if not p.lower().endswith(".gpx"):
-            raise ValueError(
-                f"output_path must be a directory or a .gpx file, got: {output_path}"
-            )
-        return p
-
-    base_dir = _resolve_download_dir(None) or os.path.abspath("./courses")
-    return os.path.join(base_dir, f"{course_id}.gpx")
 
 
 def _course_preview(client: Any, course_id: int) -> Dict[str, Any]:
@@ -291,31 +270,25 @@ def register_tools(app):
             return f"Error fetching course details: {str(e)}"
 
     @app.tool()
-    async def download_course_gpx(
-        course_id: int,
-        output_path: Optional[str] = None,
-    ) -> str:
-        """Download a Garmin Connect course as a GPX file.
+    async def download_course_gpx(course_id: int) -> str:
+        """Download a Garmin Connect course as a GPX file kept on the server.
 
         The GPX is rebuilt from the course's track points (lat/lon/elevation)
         and course points (as waypoints); it is not the originally uploaded file.
 
+        The file goes into your own folder on the server, named
+        "course-{course_id}.gpx", replacing an earlier download of it. The reply
+        gives that file_name, which upload_course accepts as saved_file.
+
         Args:
             course_id: ID of the course to download.
-            output_path: Optional destination directory (saved as {course_id}.gpx)
-                or file path ending in .gpx; any other file path is rejected.
-                Defaults to the download_activity_file directory
-                (GARMIN_FIT_DOWNLOAD_DIR, then set_fit_download_dir), else
-                ./courses/{course_id}.gpx.
         """
         try:
-            target_path = _resolve_gpx_output_path(course_id, output_path)
+            user_files.require_id(course_id)
 
             data = garmin_client.client.connectapi(f"/course-service/course/{course_id}")
             if not isinstance(data, dict) or not data.get("geoPoints"):
                 return f"Error: course {course_id} not found or missing geoPoints."
-
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
 
             name = data.get("courseName") or f"Garmin Course {course_id}"
             geo_points = data.get("geoPoints") or []
@@ -352,15 +325,16 @@ def register_tools(app):
             lines.append("  </trk>")
             lines.append("</gpx>")
 
-            with open(target_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines))
+            file_name = user_files.save(
+                "course", course_id, "gpx", "\n".join(lines).encode("utf-8")
+            )
 
             return json.dumps(
                 {
                     "status": "success",
                     "course_id": course_id,
                     "name": name,
-                    "gpx_path": target_path,
+                    "file_name": file_name,
                     "waypoints_count": len(course_points),
                     "track_points_count": len(geo_points),
                 },
@@ -371,18 +345,23 @@ def register_tools(app):
 
     @app.tool()
     async def upload_course(
-        gpx_path: str,
+        gpx_content: Optional[str] = None,
+        saved_file: Optional[str] = None,
         course_name: Optional[str] = None,
         activity_type: str = "running",
         description: Optional[str] = None,
     ) -> str:
-        """Upload a GPX file as a Garmin Connect Course.
+        """Upload a GPX route as a Garmin Connect Course.
 
         The course can then be loaded onto the watch (sync or "Send to Device")
         and used as a navigation course or to build a PacePro strategy.
 
+        Give exactly one of gpx_content or saved_file.
+
         Args:
-            gpx_path: Absolute path to the .gpx file on disk.
+            gpx_content: The text of the GPX file itself, up to 5 MB.
+            saved_file: The file_name of a GPX you downloaded earlier, such as
+                "course-123.gpx" or "activity-456.gpx". Not a path.
             course_name: Override the course name. Defaults to the name parsed
                 from the GPX file. Max 128 characters; Garmin rejects longer.
             activity_type: One of running, cycling, hiking, walking, trail_running,
@@ -391,12 +370,8 @@ def register_tools(app):
                 Max 512 characters; Garmin rejects longer.
         """
         try:
-            _p = pathlib.Path(gpx_path)
-            if _p.suffix.lower() != ".gpx":
-                return f"Error: only .gpx files are allowed, got: {_p.suffix or '(no extension)'}"
-            gpx_path = str(_p.resolve())
-            if not os.path.isfile(gpx_path):
-                return f"Error: GPX file not found: {gpx_path}"
+            if (gpx_content is None) == (saved_file is None):
+                return "Error: give exactly one of gpx_content or saved_file."
 
             activity_type_id = _ACTIVITY_TYPE_IDS.get(activity_type.lower())
             if activity_type_id is None:
@@ -405,8 +380,14 @@ def register_tools(app):
                     f"Supported: {', '.join(sorted(_ACTIVITY_TYPE_IDS))}."
                 )
 
-            with open(gpx_path, "rb") as f:
-                gpx_bytes = f.read()
+            if saved_file is not None:
+                gpx_bytes = user_files.read_gpx(saved_file)
+                upload_name = saved_file
+            else:
+                gpx_bytes = gpx_content.encode("utf-8")
+                upload_name = "course.gpx"
+                if len(gpx_bytes) > _MAX_GPX_CONTENT:
+                    return "Error: gpx_content is larger than 5 MB."
 
             # Step 1: parse the GPX server-side
             parsed = garmin_client.client.post(
@@ -414,7 +395,7 @@ def register_tools(app):
                 "/course-service/course/import",
                 files={
                     "file": (
-                        os.path.basename(gpx_path),
+                        upload_name,
                         io.BytesIO(gpx_bytes),
                         "application/gpx+xml",
                     )
@@ -425,7 +406,7 @@ def register_tools(app):
             effective_name = (
                 course_name
                 or parsed.get("courseName")
-                or os.path.splitext(os.path.basename(gpx_path))[0]
+                or (saved_file.removesuffix(".gpx") if saved_file else "Imported course")
             )
 
             # Step 2: build the create payload and save

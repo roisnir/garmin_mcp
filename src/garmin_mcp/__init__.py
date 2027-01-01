@@ -38,6 +38,7 @@ from garmin_mcp import courses
 from garmin_mcp import activity_analysis
 from garmin_mcp import calendar_events
 from garmin_mcp import user_clients
+from garmin_mcp import user_files
 from garmin_mcp import oauth_provider
 from garmin_mcp.tool_annotations import annotations_for
 from garmin_mcp.tool_profiles import resolve_tool_profile
@@ -867,6 +868,9 @@ def main():
         pending_client = _PendingGarminClient(timeout=90.0)
         pending_client.start(lambda: init_api(email, password))
         garmin_client = _GarminProxy(pending_client)
+
+    # Whose folder the file tools use.
+    user_files.configure(multi_user)
 
     # Configure all modules with the Garmin client
     activity_management.configure(garmin_client)

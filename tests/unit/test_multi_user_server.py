@@ -30,14 +30,14 @@ def env(monkeypatch, tmp_path):
     for name in (
         "GARMIN_MCP_HOST", "GARMIN_MCP_PORT", "GARMIN_MCP_PATH", "GARMIN_MCP_HTTP_TOKEN",
         "GARMIN_TOOL_PROFILE", "GARMIN_ENABLED_TOOLS", "GARMIN_DISABLED_TOOLS",
-        "GARMIN_FIT_DOWNLOAD_DIR", "GARMIN_MCP_ALLOWED_REDIRECT_URIS",
+        "GARMIN_MCP_ALLOWED_REDIRECT_URIS",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GARMIN_MCP_MULTI_USER", "true")
     monkeypatch.setenv("GARMIN_MCP_STATELESS_HTTP", "true")
     monkeypatch.setenv("GARMIN_MCP_TRANSPORT", "streamable-http")
     monkeypatch.setenv("GARMIN_MCP_USER_TOKENS_DIR", str(tmp_path / "users"))
-    monkeypatch.setenv("GARMIN_FIT_CONFIG", str(tmp_path / "fit.json"))
+    monkeypatch.setenv("GARMIN_MCP_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("GARMIN_MCP_PUBLIC_URL", "http://127.0.0.1:8000")
     monkeypatch.setenv("GARMIN_MCP_OAUTH_DB", str(tmp_path / "oauth.db"))
     monkeypatch.setenv("GARMIN_MCP_INVITE_FILE", str(tmp_path / "invites.txt"))
@@ -105,14 +105,49 @@ def test_every_tool_call_without_a_user_is_refused(env, tmp_path):
 
     with TestClient(_build_app(env)) as client:
         account_tool = client.post(**_request("get_full_name"))
-        # Never touches Garmin, but writes server configuration.
-        offline_tool = client.post(
-            **_request("set_fit_download_dir", {"path": str(tmp_path)})
+        # Would write a file, so it must not get as far as choosing a folder.
+        file_tool = client.post(
+            **_request("download_activity_file", {"activity_id": 1})
         )
 
     assert account_tool.status_code == 401 and "Alice" not in account_tool.text
-    assert offline_tool.status_code == 401
-    assert not (tmp_path / "fit.json").exists()
+    assert file_tool.status_code == 401
+    assert not (tmp_path / "data").exists()
+
+
+class FilesGarmin(FakeGarmin):
+    """Each account's activity file says whose it is."""
+
+    def download_activity(self, activity_id, dl_fmt=None):
+        return f"<gpx>{self.owner}</gpx>".encode()
+
+
+async def test_each_user_has_their_own_files(env, tmp_path):
+    _sign_in(tmp_path, alice_id="Alice", bob_id="Bob")
+    env.setattr(user_clients, "Garmin", FilesGarmin)
+    app = _build_app(env)
+    alice = await _access_token(tmp_path, "alice_id")
+    bob = await _access_token(tmp_path, "bob_id")
+    download = ("download_activity_file", {"activity_id": 5, "format": "gpx"})
+    stolen = ("upload_course", {"saved_file": "activity-5.gpx"})
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+        ) as client:
+            async def call(tool, token):
+                return _result_text(await client.post(**_request(*tool, token=token)))
+
+            bobs = await call(download, bob)
+            before = await call(stolen, alice)
+            await call(download, alice)
+
+    assert json.loads(bobs)["file_name"] == "activity-5.gpx"
+    assert "You have no file named activity-5.gpx" in before
+    files = tmp_path / "data" / "files"
+    assert (files / "bob_id" / "activity-5.gpx").read_bytes() == b"<gpx>Bob</gpx>"
+    assert (files / "alice_id" / "activity-5.gpx").read_bytes() == b"<gpx>Alice</gpx>"
+    assert not (files / "local").exists()
 
 
 async def test_each_request_is_served_from_its_own_users_account(env, tmp_path):

@@ -1,53 +1,53 @@
+# Settings come from a .env file next to this one (never committed). See
+# "With Docker" in README.md.
 services:
   garmin-mcp:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: garmin-mcp-server
-
-    # Option 1: Use environment variables directly
-    environment:
-      - GARMIN_EMAIL=${GARMIN_EMAIL}
-      - GARMIN_PASSWORD=${GARMIN_PASSWORD}
-      # - GARMIN_IS_CN=true  # Uncomment to use Garmin Connect China (garmin.cn)
-      # - GARMIN_TZ=America/Los_Angeles  # Your time zone; the container runs in UTC
-      # Serve over HTTP instead of stdio, protected by a shared secret that the
-      # client must send as "Authorization: Bearer <token>" (generate one with
-      # `openssl rand -hex 32`). Also uncomment the `ports:` block below.
-      # - GARMIN_MCP_TRANSPORT=streamable-http
-      # - GARMIN_MCP_HOST=0.0.0.0
-      # - GARMIN_MCP_HTTP_TOKEN=${GARMIN_MCP_HTTP_TOKEN}
-
-    # Option 2: Use file-based secrets (uncomment to use)
-    # environment:
-    #   - GARMIN_EMAIL_FILE=/run/secrets/garmin_email
-    #   - GARMIN_PASSWORD_FILE=/run/secrets/garmin_password
-    # secrets:
-    #   - garmin_email
-    #   - garmin_password
-
-    # Expose the HTTP transport (only with GARMIN_MCP_HTTP_TOKEN set above)
-    # ports:
-    #   - "8000:8000"
-
-    # Mount volume to persist Garmin OAuth tokens
-    volumes:
-      - garmin-tokens:/root/.garminconnect
-
-    # Restart policy
+    container_name: ${GARMIN_MCP_CONTAINER_NAME:-garmin-mcp-server}
     restart: unless-stopped
 
-    # Optional: Set stdin_open and tty for interactive MFA input
-    stdin_open: true
-    tty: true
+    # Locked down: non-root, nothing writable but /data and /tmp.
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # Every GARMIN_* setting of the server: credentials, GARMIN_MCP_HTTP_TOKEN,
+    # GARMIN_TZ, GARMIN_TOOL_PROFILE and so on.
+    env_file:
+      - path: ${GARMIN_MCP_ENV_FILE:-.env}
+        required: false
+    # These override the env file: they describe the inside of the container.
+    environment:
+      GARMIN_MCP_TRANSPORT: streamable-http
+      GARMIN_MCP_HOST: 0.0.0.0
+      GARMIN_MCP_PORT: "8000"
+      GARMINTOKENS: /data/tokens
+      GARMINTOKENS_BASE64: /data/tokens_base64
+      GARMIN_MCP_DATA_DIR: /data
+      GARMIN_MCP_USER_TOKENS_DIR: /data/users
+      GARMIN_MCP_OAUTH_DB: /data/oauth.db
+      GARMIN_MCP_INVITE_FILE: /config/invites.txt
+
+    # Reachable from this host only, so a reverse proxy stays the only way in.
+    # A proxy that runs in a container cannot reach 127.0.0.1: set
+    # GARMIN_MCP_PUBLISH_ADDRESS to the Docker bridge address (often
+    # 172.17.0.1). Never set it to 0.0.0.0.
+    ports:
+      - "${GARMIN_MCP_PUBLISH_ADDRESS:-127.0.0.1}:${GARMIN_MCP_PUBLISHED_PORT:-8000}:8000"
+
+    volumes:
+      # Tokens, the sign-in database and users' files. The only writable mount.
+      - garmin-data:/data
+      # invites.txt for multi-user mode, one email per line.
+      - ${GARMIN_MCP_CONFIG_DIR:-./config}:/config:ro
+    tmpfs:
+      - /tmp
 
 volumes:
-  garmin-tokens:
+  garmin-data:
     driver: local
-
-# Uncomment if using file-based secrets
-# secrets:
-#   garmin_email:
-#     file: ./secrets/garmin_email.txt
-#   garmin_password:
-#     file: ./secrets/garmin_password.txt

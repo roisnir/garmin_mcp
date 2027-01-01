@@ -43,3 +43,14 @@ jobs:
         else
           echo "❌ Tests did not pass (outcome: ${{ steps.tests.outcome }})"
         fi
+
+  container:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Build the image and check it is locked down
+      run: ./scripts/check_container.sh
+      timeout-minutes: 10
